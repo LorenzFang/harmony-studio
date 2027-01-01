@@ -88,6 +88,50 @@ class TestHarmonyStudioBackend(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.content.startswith(b"MThd"))
 
+    def test_sample_separate_and_reverse_pitch_process(self) -> None:
+        sr = 22050
+        t = np.linspace(0, 1.2, int(sr * 1.2), endpoint=False)
+        # Mix a harmonic tone + sharp percussive clicks
+        audio = 0.35 * np.sin(2 * np.pi * 330.0 * t)
+        for pos in [0.1, 0.45, 0.8]:
+            idx = int(pos * sr)
+            audio[idx : idx + 200] += 0.6 * np.exp(-np.linspace(0, 6, 200))
+        buf = io.BytesIO()
+        sf.write(buf, audio.astype(np.float32), sr, format="WAV", subtype="PCM_16")
+        wav_bytes = buf.getvalue()
+
+        # 1. Separate stems (HPSS)
+        resp = self.client.post(
+            "/api/sample/separate",
+            files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+            data={"mode": "hpss"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        sep = resp.json()
+        self.assertTrue(sep["ok"])
+        self.assertIn("stem_a", sep["stems"])
+        self.assertIn("stem_b", sep["stems"])
+        self.assertGreaterEqual(len(sep["slices"]), 1)
+
+        # 2. Slice + Reverse + Pitch Shift (+5 semitones) + Time Stretch (0.85x)
+        resp2 = self.client.post(
+            "/api/sample/process",
+            files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+            data={
+                "start_sec": "0.1",
+                "end_sec": "1.0",
+                "reverse": "true",
+                "pitch_semitones": "5",
+                "time_stretch": "0.85",
+            },
+        )
+        self.assertEqual(resp2.status_code, 200)
+        proc = resp2.json()
+        self.assertTrue(proc["ok"])
+        self.assertTrue(proc["reverse"])
+        self.assertEqual(proc["pitch_semitones"], 5.0)
+        self.assertTrue(len(proc["audio_base64_wav"]) > 100)
+
 
 if __name__ == "__main__":
     unittest.main()

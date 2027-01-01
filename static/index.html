@@ -118,6 +118,7 @@
       <div class="dock-tabs">
         <div class="tab-group">
           <button class="dock-tab active" data-tab="pianoroll">🎹 钢琴卷帘</button>
+          <button class="dock-tab" data-tab="sampler">✂️ 采样切片机 Sample One</button>
           <button class="dock-tab" data-tab="fxrack">🎛️ 效果器机架 (10插件)</button>
           <button class="dock-tab" data-tab="autotune">🎯 Auto-Tune 修音</button>
           <button class="dock-tab" data-tab="harmony">🎼 和弦与织体</button>
@@ -146,6 +147,60 @@
       <div class="dock-pane active" id="pane-pianoroll">
         <div class="pr-scroll" id="pianoRollWrap">
           <canvas id="pianoRollCanvas"></canvas>
+        </div>
+      </div>
+
+      <!-- Tab 1.5: Sample One XT — Stem Separation, Waveform Slicer, Reverse, Pitch & 8-Pad MPC -->
+      <div class="dock-pane" id="pane-sampler">
+        <div class="sampler-layout">
+          <div class="sampler-main">
+            <div class="sampler-bar">
+              <label class="t-btn accent file-upload-btn">
+                ↑ 导入歌曲/音频采样
+                <input id="smpFileInput" type="file" accept="audio/*" hidden />
+              </label>
+              <button id="btnSmpRec" class="hum-rec-btn">● 录音采样</button>
+              <select id="smpSepMode" class="s1-select" title="音源分离方式">
+                <option value="hpss">HPSS：旋律人声 / 鼓点分离</option>
+                <option value="midside">Mid/Side：中置人声 / 侧边伴奏</option>
+              </select>
+              <div class="stem-tabs" id="stemTabs">
+                <button class="stem-btn active" data-stem="original">原曲</button>
+                <button class="stem-btn" data-stem="stem_a">分轨 A</button>
+                <button class="stem-btn" data-stem="stem_b">分轨 B</button>
+              </div>
+              <span class="muted-note" id="smpRangeLabel">拖拽波形框选细节片段</span>
+            </div>
+
+            <div class="wave-box">
+              <canvas id="smpWaveCanvas" width="760" height="92"></canvas>
+            </div>
+
+            <div class="smp-fx-row">
+              <button id="btnSmpReverse" class="t-btn">⏪ 倒放：关</button>
+              <label class="smp-slider">音高 <strong id="smpPitchVal">0 半音</strong>
+                <input id="smpPitch" type="range" min="-12" max="12" step="1" value="0" />
+              </label>
+              <label class="smp-slider">速度 <strong id="smpSpeedVal">1.00x</strong>
+                <input id="smpSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </label>
+              <button class="t-btn" data-smppreset="rev_swell">🌀 倒放反抽</button>
+              <button class="t-btn" data-smppreset="vocal_chop">⬆️ 高音 Chop (+5)</button>
+              <button class="t-btn" data-smppreset="dark_drop">⬇️ 暗黑降调 (-5)</button>
+              <button id="btnSmpProcessPlay" class="cmd-btn" disabled>⚡ 处理并试听</button>
+              <button id="btnSmpSavePad" class="t-btn accent" disabled>📌 存入选中垫</button>
+              <button id="btnSmpDownload" class="t-btn" disabled>↓ 导出 WAV</button>
+            </div>
+            <p class="muted-note" id="smpStatusText">导入任意歌曲片段 → 自动分离旋律与鼓点 → 框选你喜欢的细节 → 倒放 / 升调 / 过 10 款效果器机架 → 存入右侧 8 垫用键盘 1–8 敲击！</p>
+          </div>
+
+          <div class="mpc-panel">
+            <div class="mpc-head">
+              <span>🎛️ 8-Pad MPC 采样垫 (键盘 1–8)</span>
+              <button id="btnAutoChop" class="inst-mini" disabled>✂️ 自动切 8 块</button>
+            </div>
+            <div class="mpc-grid" id="mpcGrid"></div>
+          </div>
         </div>
       </div>
 

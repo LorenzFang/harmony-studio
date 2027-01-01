@@ -767,6 +767,195 @@ async def autotune_endpoint(
     }
 
 
+def _encode_wav_b64(audio: np.ndarray, sr: int) -> str:
+    peak = float(np.max(np.abs(audio))) if len(audio) else 1.0
+    if peak > 0.96:
+        audio = audio * (0.96 / peak)
+    buf = io.BytesIO()
+    sf.write(buf, audio.astype(np.float32), sr, format="WAV", subtype="PCM_16")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _compute_peaks(audio: np.ndarray, bins: int = 240) -> list[float]:
+    if len(audio) == 0:
+        return []
+    mono = audio.mean(axis=1) if audio.ndim > 1 else audio
+    step = max(1, len(mono) // bins)
+    peaks = []
+    for i in range(0, len(mono), step):
+        seg = mono[i : i + step]
+        peaks.append(round(float(np.max(np.abs(seg))), 3))
+    return peaks[:bins]
+
+
+@app.post("/api/sample/separate")
+async def sample_separate(
+    file: UploadFile = File(...),
+    mode: str = Form("hpss"),
+) -> dict[str, Any]:
+    """
+    Separate an uploaded audio clip into stems + auto-detect transient slice points:
+    - mode="hpss": Harmonic (melody/chords/vocals) + Percussive (drums/hits) via librosa.effects.hpss
+    - mode="midside": Center (lead vocal/center) + Side (stereo accompaniment) for stereo files
+    """
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+
+    try:
+        audio, sr = sf.read(io.BytesIO(raw), dtype="float32")
+    except Exception:
+        try:
+            audio, sr = librosa.load(io.BytesIO(raw), sr=22050, mono=False)
+            if audio.ndim == 2:
+                audio = audio.T
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Audio decode failed: {exc}") from exc
+
+    # Cap to 35 seconds for fast interactive chopping
+    max_samples = int(sr * 35)
+    if len(audio) > max_samples:
+        audio = audio[:max_samples]
+
+    mono = audio.mean(axis=1) if audio.ndim > 1 else audio
+    if sr != 22050:
+        mono_22k = librosa.resample(mono, orig_sr=sr, target_sr=22050)
+        sr_out = 22050
+    else:
+        mono_22k = mono
+        sr_out = sr
+
+    duration = round(len(mono_22k) / float(sr_out), 3)
+
+    # Detect up to 8 transient slice markers for MPC auto-chop
+    onsets = librosa.onset.onset_detect(y=mono_22k, sr=sr_out, units="time", backtrack=True)
+    slice_points = [0.0]
+    for t in onsets:
+        tf = round(float(t), 3)
+        if tf - slice_points[-1] >= max(0.25, duration / 12.0):
+            slice_points.append(tf)
+        if len(slice_points) >= 8:
+            break
+
+    stems: dict[str, dict[str, Any]] = {
+        "original": {
+            "label": "原曲 Original",
+            "peaks": _compute_peaks(mono_22k),
+            "audio_base64_wav": _encode_wav_b64(mono_22k, sr_out),
+        }
+    }
+
+    if mode == "midside" and audio.ndim == 2 and audio.shape[1] >= 2:
+        left = audio[:, 0]
+        right = audio[:, 1]
+        if sr != sr_out:
+            left = librosa.resample(left, orig_sr=sr, target_sr=sr_out)
+            right = librosa.resample(right, orig_sr=sr, target_sr=sr_out)
+        side = (left - right) * 0.5
+        # Soft center extraction (Mid minus high-energy side bleed)
+        mid = (left + right) * 0.5
+        stems["stem_a"] = {
+            "label": "🎤 中置人声/主奏 (Center)",
+            "peaks": _compute_peaks(mid),
+            "audio_base64_wav": _encode_wav_b64(mid, sr_out),
+        }
+        stems["stem_b"] = {
+            "label": "🌌 侧边伴奏/空间 (Sides)",
+            "peaks": _compute_peaks(side),
+            "audio_base64_wav": _encode_wav_b64(side, sr_out),
+        }
+    else:
+        harm, perc = librosa.effects.hpss(mono_22k, margin=(1.5, 2.5))
+        stems["stem_a"] = {
+            "label": "🎹 旋律与人声层 (Harmonic)",
+            "peaks": _compute_peaks(harm),
+            "audio_base64_wav": _encode_wav_b64(harm, sr_out),
+        }
+        stems["stem_b"] = {
+            "label": "🥁 鼓点与节奏层 (Percussive)",
+            "peaks": _compute_peaks(perc),
+            "audio_base64_wav": _encode_wav_b64(perc, sr_out),
+        }
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "sample_rate": sr_out,
+        "duration_sec": duration,
+        "slices": slice_points,
+        "stems": stems,
+    }
+
+
+@app.post("/api/sample/process")
+async def sample_process(
+    file: UploadFile = File(...),
+    start_sec: float = Form(0.0),
+    end_sec: float = Form(0.0),
+    reverse: bool = Form(False),
+    pitch_semitones: float = Form(0.0),
+    time_stretch: float = Form(1.0),
+) -> dict[str, Any]:
+    """
+    Slice and transform an audio sample (Jabbawockeez / Sample One XT style):
+    - Trim [start_sec, end_sec]
+    - Independent Pitch Shift (-12..+12 semitones without changing speed)
+    - Independent Time Stretch (0.5x..2.0x without changing pitch)
+    - Reverse playback
+    - Soft 12ms anti-click fade in/out
+    """
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+    try:
+        audio, sr = sf.read(io.BytesIO(raw), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != 22050:
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=22050)
+            sr = 22050
+    except Exception:
+        try:
+            audio, sr = librosa.load(io.BytesIO(raw), sr=22050, mono=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Audio decode failed: {exc}") from exc
+
+    n = len(audio)
+    i0 = max(0, min(n - 1, int(round(start_sec * sr))))
+    i1 = n if end_sec <= start_sec else max(i0 + 512, min(n, int(round(end_sec * sr))))
+    seg = audio[i0:i1].copy()
+
+    # Clamp parameters safely
+    pitch_semitones = float(np.clip(pitch_semitones, -12.0, 12.0))
+    time_stretch = float(np.clip(time_stretch, 0.5, 2.0))
+
+    if abs(time_stretch - 1.0) > 0.02 and len(seg) >= 1024:
+        seg = librosa.effects.time_stretch(seg, rate=time_stretch)
+
+    if abs(pitch_semitones) > 0.05 and len(seg) >= 1024:
+        seg = librosa.effects.pitch_shift(seg, sr=sr, n_steps=pitch_semitones, n_fft=1024)
+
+    if reverse:
+        seg = seg[::-1].copy()
+
+    # Anti-click short fade in/out (12ms)
+    fade = min(len(seg) // 6, int(sr * 0.012))
+    if fade > 4:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        seg[:fade] *= ramp
+        seg[-fade:] *= ramp[::-1]
+
+    return {
+        "ok": True,
+        "duration_sec": round(len(seg) / float(sr), 3),
+        "reverse": reverse,
+        "pitch_semitones": pitch_semitones,
+        "time_stretch": time_stretch,
+        "peaks": _compute_peaks(seg, bins=160),
+        "audio_base64_wav": _encode_wav_b64(seg, sr),
+    }
+
+
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")

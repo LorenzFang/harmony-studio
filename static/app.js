@@ -75,6 +75,23 @@ const els = {
   browserSearch: document.getElementById("browserSearch"),
   browserCount: document.getElementById("browserCount"),
   browserGrid: document.getElementById("browserGrid"),
+  smpFileInput: document.getElementById("smpFileInput"),
+  btnSmpRec: document.getElementById("btnSmpRec"),
+  smpSepMode: document.getElementById("smpSepMode"),
+  stemTabs: document.getElementById("stemTabs"),
+  smpRangeLabel: document.getElementById("smpRangeLabel"),
+  smpWaveCanvas: document.getElementById("smpWaveCanvas"),
+  btnSmpReverse: document.getElementById("btnSmpReverse"),
+  smpPitch: document.getElementById("smpPitch"),
+  smpPitchVal: document.getElementById("smpPitchVal"),
+  smpSpeed: document.getElementById("smpSpeed"),
+  smpSpeedVal: document.getElementById("smpSpeedVal"),
+  btnSmpProcessPlay: document.getElementById("btnSmpProcessPlay"),
+  btnSmpSavePad: document.getElementById("btnSmpSavePad"),
+  btnSmpDownload: document.getElementById("btnSmpDownload"),
+  smpStatusText: document.getElementById("smpStatusText"),
+  btnAutoChop: document.getElementById("btnAutoChop"),
+  mpcGrid: document.getElementById("mpcGrid"),
 };
 
 // DAW Project State
@@ -1323,8 +1340,360 @@ function renderInstrumentBrowser(filter = "") {
 
 els.browserSearch.addEventListener("input", () => renderInstrumentBrowser(els.browserSearch.value));
 
+// ---- Sample One XT — Stem Slicer, Reverse/Pitch DSP & 8-Pad MPC ----
+function b64WavToBlob(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: "audio/wav" });
+}
+
+const smpState = {
+  duration: 0,
+  slices: [],
+  stems: null, // { original, stem_a, stem_b } with { label, peaks, blob }
+  activeStem: "original",
+  selStartRatio: 0,
+  selEndRatio: 1,
+  reverse: false,
+  lastProcessedBlob: null,
+  selectedPad: 0,
+  pads: Array.from({ length: 8 }, (_, i) => ({
+    index: i,
+    label: `Pad ${i + 1}`,
+    blob: null,
+    audioBuffer: null,
+  })),
+};
+
+const smpRecorder = new WavMicRecorder();
+
+function renderMpcPads() {
+  if (!els.mpcGrid) return;
+  els.mpcGrid.innerHTML = "";
+  smpState.pads.forEach((pad, idx) => {
+    const btn = document.createElement("button");
+    btn.className = `mpc-pad ${pad.blob ? "loaded" : ""} ${idx === smpState.selectedPad ? "selected" : ""}`;
+    btn.dataset.pad = String(idx);
+    btn.innerHTML = `<span class="mpc-pad-num">[${idx + 1}]</span><span class="mpc-pad-lbl">${pad.label}</span>`;
+    btn.addEventListener("click", () => {
+      smpState.selectedPad = idx;
+      renderMpcPads();
+      triggerMpcPad(idx);
+    });
+    els.mpcGrid.appendChild(btn);
+  });
+}
+
+async function triggerMpcPad(idx) {
+  const pad = smpState.pads[idx];
+  const btn = els.mpcGrid?.querySelector(`[data-pad="${idx}"]`);
+  if (btn) {
+    btn.classList.add("hit");
+    setTimeout(() => btn.classList.remove("hit"), 140);
+  }
+  if (!pad?.blob) return;
+  await audio.playAudioBlobThroughFx(pad.blob);
+}
+
+function drawSamplerWaveform() {
+  const canvas = els.smpWaveCanvas;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const stem = smpState.stems?.[smpState.activeStem];
+  if (!stem?.peaks?.length) {
+    ctx.fillStyle = "rgba(255,255,255,0.24)";
+    ctx.font = "12px sans-serif";
+    ctx.fillText("点击左上角「↑ 导入歌曲/音频采样」或「● 录音采样」，自动分离声部并显示波形", 16, h / 2 + 4);
+    return;
+  }
+
+  // Highlighted selection region
+  const x0 = Math.min(smpState.selStartRatio, smpState.selEndRatio) * w;
+  const x1 = Math.max(smpState.selStartRatio, smpState.selEndRatio) * w;
+  ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+  ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+
+  // Waveform bars
+  const peaks = stem.peaks;
+  const barW = w / peaks.length;
+  for (let i = 0; i < peaks.length; i++) {
+    const x = i * barW;
+    const bh = Math.max(2, peaks[i] * (h - 14));
+    const inside = x >= x0 && x <= x1;
+    ctx.fillStyle = inside ? "#38bdf8" : "#475569";
+    ctx.fillRect(x, (h - bh) / 2, Math.max(1.5, barW - 0.8), bh);
+  }
+
+  // Transient slice markers
+  if (smpState.duration > 0) {
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.55)";
+    ctx.lineWidth = 1;
+    for (const st of smpState.slices) {
+      const sx = (st / smpState.duration) * w;
+      ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, h); ctx.stroke();
+    }
+  }
+
+  // Selection edges
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x0, 0); ctx.lineTo(x0, h);
+  ctx.moveTo(x1, 0); ctx.lineTo(x1, h);
+  ctx.stroke();
+
+  const t0 = (Math.min(smpState.selStartRatio, smpState.selEndRatio) * smpState.duration).toFixed(2);
+  const t1 = (Math.max(smpState.selStartRatio, smpState.selEndRatio) * smpState.duration).toFixed(2);
+  els.smpRangeLabel.textContent = `选区：${t0}s → ${t1}s（共 ${smpState.duration.toFixed(2)}s）`;
+}
+
+// Drag on waveform to frame any detail snippet
+let draggingWave = false;
+els.smpWaveCanvas.addEventListener("pointerdown", (e) => {
+  if (!smpState.stems) return;
+  draggingWave = true;
+  els.smpWaveCanvas.setPointerCapture(e.pointerId);
+  const r = els.smpWaveCanvas.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  smpState.selStartRatio = ratio;
+  smpState.selEndRatio = Math.min(1, ratio + 0.04);
+  drawSamplerWaveform();
+});
+els.smpWaveCanvas.addEventListener("pointermove", (e) => {
+  if (!draggingWave) return;
+  const r = els.smpWaveCanvas.getBoundingClientRect();
+  smpState.selEndRatio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  drawSamplerWaveform();
+});
+els.smpWaveCanvas.addEventListener("pointerup", () => { draggingWave = false; });
+
+async function loadAndSeparateSample(blob, filename = "sample.wav") {
+  els.smpStatusText.textContent = "⏳ 正在用 librosa 分离声部并检测瞬态切片点...";
+  const fd = new FormData();
+  fd.append("file", blob, filename);
+  fd.append("mode", els.smpSepMode.value);
+
+  try {
+    const res = await fetch("/api/sample/separate", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.detail || "分离失败");
+
+    smpState.duration = data.duration_sec;
+    smpState.slices = data.slices || [];
+    smpState.stems = {};
+    for (const [k, v] of Object.entries(data.stems)) {
+      smpState.stems[k] = {
+        label: v.label,
+        peaks: v.peaks,
+        blob: b64WavToBlob(v.audio_base64_wav),
+      };
+    }
+    smpState.activeStem = "original";
+    smpState.selStartRatio = 0;
+    smpState.selEndRatio = 1;
+
+    // Update stem buttons with real names
+    els.stemTabs.querySelectorAll(".stem-btn").forEach((b) => {
+      const k = b.dataset.stem;
+      b.classList.toggle("active", k === "original");
+      if (smpState.stems[k]) b.textContent = smpState.stems[k].label;
+    });
+
+    els.btnSmpProcessPlay.disabled = false;
+    els.btnSmpSavePad.disabled = false;
+    els.btnAutoChop.disabled = false;
+    drawSamplerWaveform();
+    els.smpStatusText.textContent = `✓ 分离完成（${data.duration_sec}s，检测到 ${smpState.slices.length} 个切片点）！切换上方分轨、框选细节，试试「🌀 倒放反抽」或「⬆️ 高音 Chop (+5)」！`;
+    setStatus(`✂️ 采样分离就绪（${filename}）`, "#34d399");
+  } catch (err) {
+    els.smpStatusText.textContent = `采样分离失败：${err.message}`;
+  }
+}
+
+els.smpFileInput.addEventListener("change", async () => {
+  const f = els.smpFileInput.files?.[0];
+  if (!f) return;
+  await loadAndSeparateSample(f, f.name);
+  els.smpFileInput.value = "";
+});
+
+els.btnSmpRec.addEventListener("click", async () => {
+  if (!smpRecorder.isRecording) {
+    try {
+      await smpRecorder.start();
+      els.btnSmpRec.classList.add("recording");
+      els.btnSmpRec.textContent = "■ 停止并分离采样";
+      els.smpStatusText.textContent = "正在录制采样素材（Beatbox / 人声 / 乐器 / 环境音）...";
+    } catch (err) {
+      els.smpStatusText.textContent = `麦克风失败：${err.message}`;
+    }
+  } else {
+    const wav = smpRecorder.stop();
+    els.btnSmpRec.classList.remove("recording");
+    els.btnSmpRec.textContent = "● 录音采样";
+    await loadAndSeparateSample(wav, "mic-sample.wav");
+  }
+});
+
+els.stemTabs.querySelectorAll(".stem-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (!smpState.stems) return;
+    smpState.activeStem = btn.dataset.stem;
+    els.stemTabs.querySelectorAll(".stem-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    drawSamplerWaveform();
+  });
+});
+
+els.btnSmpReverse.addEventListener("click", () => {
+  smpState.reverse = !smpState.reverse;
+  els.btnSmpReverse.classList.toggle("active", smpState.reverse);
+  els.btnSmpReverse.textContent = smpState.reverse ? "⏪ 倒放：开" : "⏪ 倒放：关";
+});
+
+els.smpPitch.addEventListener("input", () => {
+  const v = Number(els.smpPitch.value);
+  els.smpPitchVal.textContent = `${v > 0 ? "+" : ""}${v} 半音`;
+});
+els.smpSpeed.addEventListener("input", () => {
+  els.smpSpeedVal.textContent = `${Number(els.smpSpeed.value).toFixed(2)}x`;
+});
+
+document.querySelectorAll("[data-smppreset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const id = btn.dataset.smppreset;
+    if (id === "rev_swell") {
+      smpState.reverse = true;
+      els.smpPitch.value = "0";
+      els.smpSpeed.value = "0.85";
+    } else if (id === "vocal_chop") {
+      smpState.reverse = false;
+      els.smpPitch.value = "5";
+      els.smpSpeed.value = "1.0";
+    } else if (id === "dark_drop") {
+      smpState.reverse = false;
+      els.smpPitch.value = "-5";
+      els.smpSpeed.value = "0.8";
+    }
+    els.btnSmpReverse.classList.toggle("active", smpState.reverse);
+    els.btnSmpReverse.textContent = smpState.reverse ? "⏪ 倒放：开" : "⏪ 倒放：关";
+    els.smpPitch.dispatchEvent(new Event("input"));
+    els.smpSpeed.dispatchEvent(new Event("input"));
+    if (smpState.stems) processCurrentSlice(true);
+  });
+});
+
+async function processCurrentSlice(playAfter = true) {
+  const stem = smpState.stems?.[smpState.activeStem];
+  if (!stem) return null;
+
+  const startSec = Math.min(smpState.selStartRatio, smpState.selEndRatio) * smpState.duration;
+  const endSec = Math.max(smpState.selStartRatio, smpState.selEndRatio) * smpState.duration;
+
+  els.smpStatusText.textContent = "⏳ 正在渲染切片变形（倒放 / 变调 / 变速）...";
+  const fd = new FormData();
+  fd.append("file", stem.blob, "stem.wav");
+  fd.append("start_sec", String(startSec));
+  fd.append("end_sec", String(endSec));
+  fd.append("reverse", String(smpState.reverse));
+  fd.append("pitch_semitones", els.smpPitch.value);
+  fd.append("time_stretch", els.smpSpeed.value);
+
+  try {
+    const res = await fetch("/api/sample/process", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.detail || "处理失败");
+    const blob = b64WavToBlob(data.audio_base64_wav);
+    smpState.lastProcessedBlob = blob;
+    els.btnSmpDownload.disabled = false;
+    els.smpStatusText.textContent = `✓ 处理完成（${data.duration_sec}s · ${data.reverse ? "倒放" : "正放"} · ${data.pitch_semitones >= 0 ? "+" : ""}${data.pitch_semitones}半音 · ${data.time_stretch}x），已直通 10 款效果器机架！`;
+    if (playAfter) await audio.playAudioBlobThroughFx(blob);
+    return blob;
+  } catch (err) {
+    els.smpStatusText.textContent = `处理失败：${err.message}`;
+    return null;
+  }
+}
+
+els.btnSmpProcessPlay.addEventListener("click", () => processCurrentSlice(true));
+
+els.btnSmpSavePad.addEventListener("click", async () => {
+  const blob = await processCurrentSlice(false);
+  if (!blob) return;
+  const idx = smpState.selectedPad;
+  const tag = `${smpState.reverse ? "⏪" : ""}${Number(els.smpPitch.value) !== 0 ? `${Number(els.smpPitch.value) > 0 ? "+" : ""}${els.smpPitch.value}st` : "Chop"}`;
+  smpState.pads[idx].blob = blob;
+  smpState.pads[idx].label = `${smpState.activeStem === "original" ? "原" : smpState.activeStem === "stem_a" ? "A" : "B"}·${tag}`;
+  renderMpcPads();
+  await triggerMpcPad(idx);
+  els.smpStatusText.textContent = `📌 已存入 Pad [${idx + 1}]！现在按键盘数字键 ${idx + 1} 就能随时敲击触发！`;
+});
+
+els.btnAutoChop.addEventListener("click", async () => {
+  const stem = smpState.stems?.[smpState.activeStem];
+  if (!stem || !smpState.slices.length) return;
+  els.smpStatusText.textContent = "✂️ 正在按瞬态自动切入 8 个 MPC 打击垫...";
+  const pts = [...smpState.slices];
+  while (pts.length < 8) {
+    pts.push(Number(((pts.length / 8) * smpState.duration).toFixed(3)));
+  }
+  pts.sort((a, b) => a - b);
+
+  for (let i = 0; i < 8; i++) {
+    const s0 = pts[i];
+    const s1 = i < 7 ? pts[i + 1] : smpState.duration;
+    const fd = new FormData();
+    fd.append("file", stem.blob, "stem.wav");
+    fd.append("start_sec", String(s0));
+    fd.append("end_sec", String(Math.max(s0 + 0.18, s1)));
+    fd.append("reverse", String(smpState.reverse));
+    fd.append("pitch_semitones", els.smpPitch.value);
+    fd.append("time_stretch", els.smpSpeed.value);
+    try {
+      const res = await fetch("/api/sample/process", { method: "POST", body: fd });
+      const data = await res.json();
+      if (data.ok) {
+        smpState.pads[i].blob = b64WavToBlob(data.audio_base64_wav);
+        smpState.pads[i].label = `Slice ${i + 1}`;
+      }
+    } catch {}
+  }
+  renderMpcPads();
+  els.smpStatusText.textContent = "🔥 8 个 MPC 打击垫已全部切好！按键盘 1–8 即可实时敲出 Jabbawockeez 式切片节奏！";
+});
+
+els.btnSmpDownload.addEventListener("click", () => {
+  if (!smpState.lastProcessedBlob) return;
+  const url = URL.createObjectURL(smpState.lastProcessedBlob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `sample-chop-${smpState.reverse ? "rev-" : ""}${els.smpPitch.value}st.wav`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// Keyboard 1–8 live MPC triggering (when not typing in inputs)
+window.addEventListener("keydown", (e) => {
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+  if (e.key >= "1" && e.key <= "8") {
+    const idx = Number(e.key) - 1;
+    if (smpState.pads[idx]?.blob) {
+      e.preventDefault();
+      smpState.selectedPad = idx;
+      renderMpcPads();
+      triggerMpcPad(idx);
+    }
+  }
+});
+
 // ---- Init ----
 renderFxRack();
 renderInstrumentBrowser();
 renderHarmonyAssistant();
+renderMpcPads();
+drawSamplerWaveform();
 loadTemplate("chopin_nocturne");
