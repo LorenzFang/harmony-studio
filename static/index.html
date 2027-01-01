@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harmony Studio · Studio One 风格真实乐器编曲工作站</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="daw-shell">
+    <!-- Top Studio One Transport & Toolbar -->
+    <header class="daw-topbar">
+      <div class="top-left">
+        <div class="logo">
+          <span class="logo-mark">♩</span>
+          <div>
+            <h1>Harmony Studio</h1>
+            <span class="logo-sub">真实采样乐器 · Chord Track · librosa + music21</span>
+          </div>
+        </div>
+
+        <select id="templateSelect" class="s1-select template-select" title="切换工程模板"></select>
+      </div>
+
+      <div class="transport-bar">
+        <button id="btnRewind" class="t-btn" title="回到第1小节">⏮</button>
+        <button id="btnPlay" class="t-btn play" title="播放 / 暂停 (空格)">▶ 播放</button>
+        <button id="btnLoop" class="t-btn active" title="循环播放">🔁</button>
+        <button id="btnMetro" class="t-btn" title="轻柔节拍器">🔔</button>
+
+        <div class="lcd-box">
+          <div class="lcd-pos" id="lcdPos">01.1</div>
+          <div class="lcd-key" id="lcdKey">A minor</div>
+        </div>
+
+        <label class="t-field">
+          <span>拍号</span>
+          <select id="timeSigSelect" class="s1-select">
+            <option value="3">3/4 华尔兹</option>
+            <option value="4" selected>4/4 常规</option>
+            <option value="6">6/8 抒情</option>
+          </select>
+        </label>
+
+        <label class="t-field">
+          <span>BPM</span>
+          <input id="bpmInput" type="number" min="45" max="180" value="76" />
+        </label>
+
+        <label class="t-field">
+          <span>小节</span>
+          <select id="barsSelect" class="s1-select">
+            <option value="4">4</option>
+            <option value="8" selected>8</option>
+            <option value="12">12</option>
+            <option value="16">16</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="top-right">
+        <button id="btnHumRecord" class="hum-rec-btn">● 哼唱作曲</button>
+        <label class="t-btn file-upload-btn" title="上传清唱/哼唱 WAV 或 MP3">
+          ↑ 导入哼唱
+          <input id="humFileInput" type="file" accept="audio/*" hidden />
+        </label>
+        <button id="btnExportMidi" class="t-btn accent">↓ 导出多轨 MIDI</button>
+      </div>
+    </header>
+
+    <!-- Status / Natural Language Arranger Bar -->
+    <div class="command-strip">
+      <span class="status-dot" id="statusDot"></span>
+      <span class="status-text" id="statusText">就绪 · 使用真实音乐会采样乐器（无塑料电子音色）</span>
+      <div class="cmd-input-wrap">
+        <input
+          id="cmdInput"
+          type="text"
+          placeholder="对编曲助手说：加一把大提琴 / 改成3/4华尔兹 / 左手换成阿尔贝蒂低音 / 换成久石让和弦 / 加上古筝..."
+        />
+        <button id="btnRunCmd" class="cmd-btn">执行</button>
+      </div>
+    </div>
+
+    <!-- Main Multi-Track Arrangement Workspace (Studio One Style) -->
+    <section class="arrange-area">
+      <!-- Global Tracks: Ruler + Arranger + Chord Track -->
+      <div class="lane-row ruler-row">
+        <div class="lane-header ruler-header">
+          <span>时间线 / 小节</span>
+          <button id="btnAddTrack" class="add-track-btn">+ 添加乐器轨</button>
+        </div>
+        <div class="lane-timeline" id="barRuler"></div>
+      </div>
+
+      <div class="lane-row global-row">
+        <div class="lane-header global-header">
+          <span class="lane-tag arranger-tag">段落轨</span>
+          <small>Arranger</small>
+        </div>
+        <div class="lane-timeline" id="arrangerLane"></div>
+      </div>
+
+      <div class="lane-row global-row chord-row">
+        <div class="lane-header global-header">
+          <span class="lane-tag chord-tag">和弦轨</span>
+          <small>点击修改 · 全局跟随</small>
+        </div>
+        <div class="lane-timeline" id="chordLane"></div>
+      </div>
+
+      <!-- Instrument Tracks Container -->
+      <div class="tracks-scroll" id="tracksContainer"></div>
+    </section>
+
+    <!-- Studio One Bottom Docked Workspace -->
+    <section class="bottom-dock">
+      <div class="dock-tabs">
+        <div class="tab-group">
+          <button class="dock-tab active" data-tab="pianoroll">🎹 钢琴卷帘</button>
+          <button class="dock-tab" data-tab="fxrack">🎛️ 效果器机架 (10插件)</button>
+          <button class="dock-tab" data-tab="autotune">🎯 Auto-Tune 修音</button>
+          <button class="dock-tab" data-tab="harmony">🎼 和弦与织体</button>
+          <button class="dock-tab" data-tab="browser">📚 128乐器库</button>
+          <button class="dock-tab" data-tab="mixer">🎚️ 混音台</button>
+        </div>
+
+        <div class="dock-tools" id="pianoRollTools">
+          <span id="selectedTrackLabel" class="dock-info">当前轨道：主旋律 / 哼唱轨</span>
+          <label class="mini-field">
+            画笔时长
+            <select id="noteDurSelect" class="s1-select">
+              <option value="0.5">半拍 (♪)</option>
+              <option value="1" selected>1 拍 (♩)</option>
+              <option value="2">2 拍 (𝅗𝅥)</option>
+              <option value="3">3 拍</option>
+              <option value="4">4 拍 (𝅝)</option>
+            </select>
+          </label>
+          <button id="btnRegenTrack" class="t-btn">↻ 按和弦轨重算本轨</button>
+          <button id="btnClearTrack" class="t-btn">清空本轨音符</button>
+        </div>
+      </div>
+
+      <!-- Tab 1: Piano Roll -->
+      <div class="dock-pane active" id="pane-pianoroll">
+        <div class="pr-scroll" id="pianoRollWrap">
+          <canvas id="pianoRollCanvas"></canvas>
+        </div>
+      </div>
+
+      <!-- Tab 2: 10-Plugin Studio One FX Rack -->
+      <div class="dock-pane" id="pane-fxrack">
+        <div class="fx-toolbar">
+          <span class="fx-toolbar-label">一键效果器链预设：</span>
+          <button class="t-btn" data-fxpreset="concert">🏛️ 古典音乐厅</button>
+          <button class="t-btn" data-fxpreset="dreamy">🌌 梦幻合唱空间</button>
+          <button class="t-btn" data-fxpreset="vintage">📻 黑胶温暖复古</button>
+          <button class="t-btn" data-fxpreset="psychedelic">🌀 迷幻移相回声</button>
+          <button class="t-btn" data-fxpreset="clean">✨ 干净原声直出</button>
+        </div>
+        <div class="fx-rack-grid" id="fxRackGrid"></div>
+      </div>
+
+      <!-- Tab 3: Auto-Tune Pro Vocal Studio -->
+      <div class="dock-pane" id="pane-autotune">
+        <div class="at-layout">
+          <div class="at-controls">
+            <h3>🎯 Auto-Tune Pro（人声实时判调与音高修音）</h3>
+            <div class="at-row">
+              <label>目标主音
+                <select id="atTonic" class="s1-select">
+                  <option>C</option><option>C#</option><option>D</option><option>Eb</option>
+                  <option>E</option><option>F</option><option>F#</option><option>G</option>
+                  <option>Ab</option><option>A</option><option>Bb</option><option>B</option>
+                </select>
+              </label>
+              <label>音阶
+                <select id="atScale" class="s1-select">
+                  <option value="major">大调 Major</option>
+                  <option value="minor">小调 Minor</option>
+                  <option value="pentatonic_major">五声大调</option>
+                  <option value="pentatonic_minor">五声小调</option>
+                  <option value="dorian">Dorian</option>
+                  <option value="chromatic">十二平均律 Chromatic</option>
+                </select>
+              </label>
+            </div>
+            <div class="at-row">
+              <label class="at-slider">修音力度 <span id="atStrengthVal">88%</span>
+                <input id="atStrength" type="range" min="0" max="1" step="0.02" value="0.88" />
+              </label>
+              <label class="at-slider">自然保留 Humanize <span id="atHumanizeVal">22%</span>
+                <input id="atHumanize" type="range" min="0" max="1" step="0.02" value="0.22" />
+              </label>
+            </div>
+            <div class="at-actions">
+              <button id="btnAtRecord" class="hum-rec-btn">● 录制人声修音</button>
+              <label class="t-btn file-upload-btn">
+                ↑ 上传人声修音
+                <input id="atFileInput" type="file" accept="audio/*" hidden />
+              </label>
+              <button id="btnAtHardPreset" class="t-btn">⚡ 硬核电音 (T-Pain)</button>
+              <button id="btnAtNaturalPreset" class="t-btn">🎤 自然人声精修</button>
+              <button id="btnAtPlay" class="t-btn accent" disabled>▶ 播放修音结果</button>
+              <button id="btnAtDownload" class="t-btn" disabled>↓ 下载修音 WAV</button>
+            </div>
+            <p class="muted-note" id="atStatusText">录制或上传清唱人声 → 后端 librosa 逐帧校正音高，并直接经过右侧 10 款效果器机架（混响/EQ/压缩/延迟）回放。</p>
+          </div>
+          <div class="at-viz">
+            <div class="at-viz-head">音高对比曲线：<span style="color:#94a3b8">虚线=原声</span> · <span style="color:#38bdf8">实线=Auto-Tune 修音后</span></div>
+            <canvas id="atCanvas" width="560" height="170"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Chord & Harmonization Assistant -->
+      <div class="dock-pane" id="pane-harmony">
+        <div class="harmony-grid">
+          <div class="harmony-col">
+            <h3>🎙️ 哼唱自动配和声方案（由 music21 推导）</h3>
+            <p class="muted-note" id="humSummaryText">点击右上角「● 哼唱作曲」对着麦克风哼唱一段旋律，这里会为你生成 4 套风格迥异的专业和弦方案（古典 / 浪漫 / 电影 / 爵士），一键套用到全局和弦轨。</p>
+            <div id="humOptionsGrid" class="prog-grid"></div>
+          </div>
+          <div class="harmony-col">
+            <h3>📚 经典大师和弦进行库（点一下所有声部自动跟随）</h3>
+            <div id="classicProgGrid" class="prog-grid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 5: 128 GM Instrument & Plugin Browser -->
+      <div class="dock-pane" id="pane-browser">
+        <div class="browser-wrap">
+          <div class="browser-bar">
+            <input id="browserSearch" type="text" placeholder="搜索全部 128 种真实乐器（如 piano, violin, harp, sax, guitar, koto, organ, choir, trumpet...）" />
+            <span class="muted-note" id="browserCount">全部 128 种 MusyngKite SoundFont 真实采样音色</span>
+          </div>
+          <div class="browser-grid" id="browserGrid"></div>
+        </div>
+      </div>
+
+      <!-- Tab 6: Console Mixer -->
+      <div class="dock-pane" id="pane-mixer">
+        <div class="mixer-console" id="mixerConsole"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Chord Picker Popover -->
+  <div class="chord-popover hidden" id="chordPopover">
+    <div class="cp-head">
+      <span id="cpTitle">编辑第 1 小节和弦</span>
+      <button id="cpClose" class="cp-close">✕</button>
+    </div>
+    <div class="cp-custom">
+      <input id="cpInput" type="text" placeholder="如 Am, Cmaj7, Fmaj7, G7, Dm9..." />
+      <button id="cpApply" class="cmd-btn">确定</button>
+    </div>
+    <div class="cp-quick" id="cpQuick"></div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1330 @@
+import {
+  INSTRUMENTS,
+  ALL_GM_INSTRUMENTS,
+  TEXTURES,
+  RealDawAudioEngine,
+  WavMicRecorder,
+} from "./sampler-engine.js";
+import { FX_CATALOG } from "./fx-rack.js";
+import { PROJECT_TEMPLATES, CLASSIC_PROGRESSIONS } from "./daw-templates.js";
+
+const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const TRACK_COLORS = ["#f59e0b", "#38bdf8", "#a78bfa", "#34d399", "#fb7185", "#fb923c", "#2dd4bf"];
+const QUICK_CHORDS = [
+  "C", "Cmaj7", "Dm", "Dm7", "Em", "Em7", "F", "Fmaj7",
+  "G", "G7", "Am", "Am7", "Am9", "Bb", "E7", "Cm",
+];
+
+function midiToName(m) {
+  return `${NOTE_NAMES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 1}`;
+}
+
+const els = {
+  templateSelect: document.getElementById("templateSelect"),
+  btnRewind: document.getElementById("btnRewind"),
+  btnPlay: document.getElementById("btnPlay"),
+  btnLoop: document.getElementById("btnLoop"),
+  btnMetro: document.getElementById("btnMetro"),
+  lcdPos: document.getElementById("lcdPos"),
+  lcdKey: document.getElementById("lcdKey"),
+  timeSigSelect: document.getElementById("timeSigSelect"),
+  bpmInput: document.getElementById("bpmInput"),
+  barsSelect: document.getElementById("barsSelect"),
+  btnHumRecord: document.getElementById("btnHumRecord"),
+  humFileInput: document.getElementById("humFileInput"),
+  btnExportMidi: document.getElementById("btnExportMidi"),
+  statusDot: document.getElementById("statusDot"),
+  statusText: document.getElementById("statusText"),
+  cmdInput: document.getElementById("cmdInput"),
+  btnRunCmd: document.getElementById("btnRunCmd"),
+  btnAddTrack: document.getElementById("btnAddTrack"),
+  barRuler: document.getElementById("barRuler"),
+  arrangerLane: document.getElementById("arrangerLane"),
+  chordLane: document.getElementById("chordLane"),
+  tracksContainer: document.getElementById("tracksContainer"),
+  selectedTrackLabel: document.getElementById("selectedTrackLabel"),
+  noteDurSelect: document.getElementById("noteDurSelect"),
+  btnRegenTrack: document.getElementById("btnRegenTrack"),
+  btnClearTrack: document.getElementById("btnClearTrack"),
+  pianoRollCanvas: document.getElementById("pianoRollCanvas"),
+  humSummaryText: document.getElementById("humSummaryText"),
+  humOptionsGrid: document.getElementById("humOptionsGrid"),
+  classicProgGrid: document.getElementById("classicProgGrid"),
+  mixerConsole: document.getElementById("mixerConsole"),
+  chordPopover: document.getElementById("chordPopover"),
+  cpTitle: document.getElementById("cpTitle"),
+  cpInput: document.getElementById("cpInput"),
+  cpApply: document.getElementById("cpApply"),
+  cpClose: document.getElementById("cpClose"),
+  cpQuick: document.getElementById("cpQuick"),
+  fxRackGrid: document.getElementById("fxRackGrid"),
+  atTonic: document.getElementById("atTonic"),
+  atScale: document.getElementById("atScale"),
+  atStrength: document.getElementById("atStrength"),
+  atStrengthVal: document.getElementById("atStrengthVal"),
+  atHumanize: document.getElementById("atHumanize"),
+  atHumanizeVal: document.getElementById("atHumanizeVal"),
+  btnAtRecord: document.getElementById("btnAtRecord"),
+  atFileInput: document.getElementById("atFileInput"),
+  btnAtHardPreset: document.getElementById("btnAtHardPreset"),
+  btnAtNaturalPreset: document.getElementById("btnAtNaturalPreset"),
+  btnAtPlay: document.getElementById("btnAtPlay"),
+  btnAtDownload: document.getElementById("btnAtDownload"),
+  atStatusText: document.getElementById("atStatusText"),
+  atCanvas: document.getElementById("atCanvas"),
+  browserSearch: document.getElementById("browserSearch"),
+  browserCount: document.getElementById("browserCount"),
+  browserGrid: document.getElementById("browserGrid"),
+};
+
+// DAW Project State
+let project = {
+  title: "肖邦式夜曲",
+  bpm: 76,
+  beatsPerBar: 3,
+  totalBars: 8,
+  humanize: 0.35,
+  masterReverb: 0.3,
+  masterVolume: 0.88,
+  keyLabel: "A 小调 (A minor)",
+  arranger: [],
+  chordTrack: [],
+  tracks: [],
+};
+
+let selectedTrackId = null;
+let editingChordIndex = -1;
+let humOptions = [];
+
+function setStatus(msg, color = "#34d399") {
+  els.statusText.textContent = msg;
+  els.statusDot.style.background = color;
+}
+
+const audio = new RealDawAudioEngine(
+  (status) => setStatus(status, status.includes("加载") ? "#f59e0b" : "#34d399"),
+  (beat, playing) => updatePlayheads(beat, playing)
+);
+audio.getTracks = () => project.tracks;
+
+// ---- Backend music21 Chord-Following Arrangement ----
+async function refreshFollowTrack(track) {
+  if (!track.followChords || track.texture === "free") return;
+  try {
+    const res = await fetch("/api/arrange-chords", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chordTrack: project.chordTrack,
+        texture: track.texture,
+        beatsPerBar: project.beatsPerBar,
+        humanize: project.humanize,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      track.notes = data.notes;
+    }
+  } catch (err) {
+    setStatus(`和弦声部推导失败：${err.message}`, "#f43f5e");
+  }
+}
+
+async function refreshAllFollowingTracks() {
+  await Promise.all(project.tracks.filter((t) => t.followChords).map((t) => refreshFollowTrack(t)));
+  renderTracks();
+  renderPianoRoll();
+}
+
+// ---- Load Project Template ----
+async function loadTemplate(templateId) {
+  const tpl = PROJECT_TEMPLATES[templateId] || PROJECT_TEMPLATES.chopin_nocturne;
+  audio.stop(true);
+  els.btnPlay.textContent = "▶ 播放";
+  els.btnPlay.classList.remove("playing");
+
+  project = {
+    title: tpl.name,
+    bpm: tpl.bpm,
+    beatsPerBar: tpl.beatsPerBar,
+    totalBars: tpl.totalBars,
+    humanize: 0.35,
+    masterReverb: 0.3,
+    masterVolume: 0.88,
+    keyLabel: tpl.keyLabel,
+    arranger: structuredClone(tpl.arranger),
+    chordTrack: structuredClone(tpl.chordTrack),
+    tracks: structuredClone(tpl.tracks),
+  };
+
+  selectedTrackId = project.tracks[0]?.id || null;
+  syncTopControls();
+  renderGlobalLanes();
+  await refreshAllFollowingTracks();
+  renderMixer();
+  setStatus(`已载入工程：${tpl.name} · 点击播放试听真实乐器采样`, "#38bdf8");
+}
+
+function syncTopControls() {
+  audio.bpm = project.bpm;
+  audio.beatsPerBar = project.beatsPerBar;
+  audio.totalBars = project.totalBars;
+  els.bpmInput.value = String(project.bpm);
+  els.timeSigSelect.value = String(project.beatsPerBar);
+  els.barsSelect.value = String(project.totalBars);
+  els.lcdKey.textContent = project.keyLabel;
+  els.lcdPos.textContent = "01.1";
+}
+
+// ---- Render Global Lanes (Ruler, Arranger, Chord Track) ----
+function renderGlobalLanes() {
+  // Bar Ruler
+  els.barRuler.innerHTML = "";
+  for (let b = 0; b < project.totalBars; b++) {
+    const el = document.createElement("div");
+    el.className = "ruler-bar";
+    el.textContent = `${b + 1}`;
+    el.addEventListener("click", () => {
+      const targetBeat = b * project.beatsPerBar;
+      audio.playheadBeat = targetBeat;
+      audio.scheduledUpToBeat = targetBeat - 0.001;
+      updatePlayheads(targetBeat, audio.isPlaying);
+    });
+    els.barRuler.appendChild(el);
+  }
+
+  // Arranger Track
+  els.arrangerLane.innerHTML = "";
+  for (const sec of project.arranger) {
+    const el = document.createElement("div");
+    el.className = "arranger-block";
+    el.style.flex = `${sec.lengthBars} 0 0`;
+    el.style.background = sec.color || "#60a5fa";
+    el.textContent = `${sec.name} (${sec.lengthBars}小节)`;
+    els.arrangerLane.appendChild(el);
+  }
+
+  // Chord Track (Studio One signature clickable chord blocks)
+  els.chordLane.innerHTML = "";
+  project.chordTrack.forEach((ch, idx) => {
+    const el = document.createElement("button");
+    el.className = "chord-block";
+    el.style.flex = `${ch.lengthBars} 0 0`;
+    el.textContent = ch.symbol;
+    el.title = `点击修改第 ${ch.bar + 1} 小节和弦（所有开启跟随的轨道会自动重配声部）`;
+    el.addEventListener("click", () => openChordPopover(idx));
+    els.chordLane.appendChild(el);
+  });
+}
+
+// ---- Render Multi-Track Arrangement ----
+function renderTracks() {
+  els.tracksContainer.innerHTML = "";
+  for (const tr of project.tracks) {
+    const row = document.createElement("div");
+    row.className = `track-row ${tr.id === selectedTrackId ? "selected" : ""}`;
+    row.style.setProperty("--track-color", tr.color);
+
+    // Header
+    const header = document.createElement("div");
+    header.className = "track-header";
+    header.addEventListener("click", (e) => {
+      if (["SELECT", "INPUT", "BUTTON"].includes(e.target.tagName)) return;
+      selectTrack(tr.id);
+    });
+
+    const instOptions = INSTRUMENTS.map(
+      (i) => `<option value="${i.id}" ${i.id === tr.instrument ? "selected" : ""}>${i.name}</option>`
+    ).join("");
+    const texOptions = TEXTURES.map(
+      (t) => `<option value="${t.id}" ${t.id === tr.texture ? "selected" : ""}>${t.name}</option>`
+    ).join("");
+
+    header.innerHTML = `
+      <div class="th-top">
+        <span class="th-dot"></span>
+        <input class="th-name" value="${tr.name}" />
+        <button class="th-mini-btn ${tr.followChords ? "f-on" : ""}" data-act="follow" title="跟随顶部和弦轨 (Follow Chords)">🔗</button>
+        <button class="th-mini-btn ${tr.muted ? "m-on" : ""}" data-act="mute" title="静音">M</button>
+        <button class="th-mini-btn ${tr.solo ? "s-on" : ""}" data-act="solo" title="独奏">S</button>
+        <button class="th-mini-btn" data-act="del" title="删除轨道">✕</button>
+      </div>
+      <div class="th-selects">
+        <select data-act="inst">${instOptions}</select>
+        <select data-act="tex">${texOptions}</select>
+      </div>
+      <div class="th-bottom">
+        <input type="range" min="0" max="1" step="0.01" value="${tr.volume}" data-act="vol" />
+      </div>
+    `;
+
+    // Bind header events
+    header.querySelector(".th-name").addEventListener("input", (e) => {
+      tr.name = e.target.value;
+      if (tr.id === selectedTrackId) els.selectedTrackLabel.textContent = `当前轨道：${tr.name}`;
+      renderMixer();
+    });
+    header.querySelector('[data-act="follow"]').addEventListener("click", async () => {
+      tr.followChords = !tr.followChords;
+      if (tr.followChords && tr.texture === "free") tr.texture = "classical_arpeggio";
+      await refreshFollowTrack(tr);
+      renderTracks();
+      renderPianoRoll();
+    });
+    header.querySelector('[data-act="mute"]').addEventListener("click", () => {
+      tr.muted = !tr.muted;
+      audio.syncTrackMix(project.tracks);
+      renderTracks();
+      renderMixer();
+    });
+    header.querySelector('[data-act="solo"]').addEventListener("click", () => {
+      tr.solo = !tr.solo;
+      audio.syncTrackMix(project.tracks);
+      renderTracks();
+      renderMixer();
+    });
+    header.querySelector('[data-act="del"]').addEventListener("click", () => {
+      if (project.tracks.length <= 1) return setStatus("至少保留 1 条乐器轨道。", "#f59e0b");
+      project.tracks = project.tracks.filter((x) => x.id !== tr.id);
+      if (selectedTrackId === tr.id) selectedTrackId = project.tracks[0].id;
+      renderTracks();
+      renderPianoRoll();
+      renderMixer();
+    });
+    header.querySelector('[data-act="inst"]').addEventListener("change", async (e) => {
+      tr.instrument = e.target.value;
+      await audio.ensureSampler(tr).catch(() => {});
+      renderMixer();
+    });
+    header.querySelector('[data-act="tex"]').addEventListener("change", async (e) => {
+      tr.texture = e.target.value;
+      tr.followChords = tr.texture !== "free";
+      if (tr.followChords) await refreshFollowTrack(tr);
+      renderTracks();
+      renderPianoRoll();
+    });
+    header.querySelector('[data-act="vol"]').addEventListener("input", (e) => {
+      tr.volume = Number(e.target.value);
+      audio.syncTrackMix(project.tracks);
+      renderMixer();
+    });
+
+    // Clip lane with miniature MIDI preview
+    const lane = document.createElement("div");
+    lane.className = "track-clip-lane";
+    lane.addEventListener("click", () => selectTrack(tr.id));
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "clip-canvas";
+    canvas.width = 920;
+    canvas.height = 80;
+    drawMiniClip(canvas, tr);
+
+    const ph = document.createElement("div");
+    ph.className = "playhead-line";
+    ph.style.left = `${(audio.playheadBeat / (project.totalBars * project.beatsPerBar)) * 100}%`;
+
+    lane.append(canvas, ph);
+    row.append(header, lane);
+    els.tracksContainer.appendChild(row);
+  }
+}
+
+function drawMiniClip(canvas, track) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Bar grid lines
+  const totalBeats = project.totalBars * project.beatsPerBar;
+  ctx.strokeStyle = "rgba(255,255,255,0.07)";
+  ctx.lineWidth = 1;
+  for (let b = 0; b <= project.totalBars; b++) {
+    const x = (b / project.totalBars) * w;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+    ctx.stroke();
+  }
+
+  // Subtle clip background
+  if (track.notes?.length) {
+    ctx.fillStyle = `${track.color}22`;
+    ctx.fillRect(2, 6, w - 4, h - 12);
+    ctx.strokeStyle = `${track.color}88`;
+    ctx.strokeRect(2, 6, w - 4, h - 12);
+
+    const midis = track.notes.map((n) => n.midi);
+    const minM = Math.min(...midis) - 3;
+    const maxM = Math.max(...midis) + 3;
+    const span = Math.max(12, maxM - minM);
+
+    ctx.fillStyle = track.color;
+    for (const n of track.notes) {
+      const x = (n.startBeat / totalBeats) * w;
+      const nw = Math.max(4, (n.durationBeats / totalBeats) * w - 1);
+      const y = h - 10 - ((n.midi - minM) / span) * (h - 20);
+      ctx.fillRect(x, y - 2, nw, 4);
+    }
+  } else {
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.font = "12px sans-serif";
+    ctx.fillText("空白轨 · 点右上角「● 哼唱作曲」或在下方钢琴卷帘自由画音符", 14, h / 2 + 4);
+  }
+}
+
+function selectTrack(trackId) {
+  selectedTrackId = trackId;
+  const tr = project.tracks.find((t) => t.id === trackId);
+  if (tr) els.selectedTrackLabel.textContent = `当前轨道：${tr.name}`;
+  renderTracks();
+  renderPianoRoll();
+}
+
+function getSelectedTrack() {
+  return project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0];
+}
+
+// ---- Chord-Aware Studio One Piano Roll ----
+const PR_HIGH = 84; // C6
+const PR_LOW = 40;  // E2
+const PR_ROW_H = 14;
+const PR_KEY_W = 52;
+const PR_BEAT_W = 56;
+
+function renderPianoRoll() {
+  const tr = getSelectedTrack();
+  if (!tr) return;
+  els.selectedTrackLabel.textContent = `当前轨道：${tr.name}（${tr.notes.length} 音符）`;
+
+  const totalBeats = project.totalBars * project.beatsPerBar;
+  const rows = PR_HIGH - PR_LOW + 1;
+  const canvas = els.pianoRollCanvas;
+  canvas.width = PR_KEY_W + totalBeats * PR_BEAT_W;
+  canvas.height = rows * PR_ROW_H;
+
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  for (let m = PR_HIGH; m >= PR_LOW; m--) {
+    const rowIdx = PR_HIGH - m;
+    const y = rowIdx * PR_ROW_H;
+    const isBlack = [1, 3, 6, 8, 10].includes(m % 12);
+
+    // Row background
+    ctx.fillStyle = isBlack ? "#11141b" : "#171b24";
+    ctx.fillRect(PR_KEY_W, y, canvas.width - PR_KEY_W, PR_ROW_H);
+
+    // Left piano key
+    ctx.fillStyle = isBlack ? "#1e222c" : "#d8dee9";
+    ctx.fillRect(0, y, PR_KEY_W - 2, PR_ROW_H - 1);
+    if (m % 12 === 0 || m % 12 === 5 || m % 12 === 9) {
+      ctx.fillStyle = isBlack ? "#94a3b8" : "#111";
+      ctx.font = "9.5px monospace";
+      ctx.fillText(midiToName(m), 6, y + 10);
+    }
+
+    ctx.strokeStyle = "rgba(255,255,255,0.045)";
+    ctx.beginPath();
+    ctx.moveTo(PR_KEY_W, y);
+    ctx.lineTo(canvas.width, y);
+    ctx.stroke();
+  }
+
+  // Beat & Bar vertical lines
+  for (let b = 0; b <= totalBeats * 2; b++) {
+    const beat = b * 0.5;
+    const x = PR_KEY_W + beat * PR_BEAT_W;
+    const isBar = Math.abs(beat % project.beatsPerBar) < 1e-4;
+    const isWholeBeat = Math.abs(beat % 1) < 1e-4;
+    ctx.strokeStyle = isBar
+      ? "rgba(56, 189, 248, 0.32)"
+      : isWholeBeat
+      ? "rgba(255,255,255,0.1)"
+      : "rgba(255,255,255,0.035)";
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, canvas.height);
+    ctx.stroke();
+  }
+
+  // Draw notes
+  for (const n of tr.notes || []) {
+    if (n.midi < PR_LOW || n.midi > PR_HIGH) continue;
+    const x = PR_KEY_W + n.startBeat * PR_BEAT_W;
+    const nw = Math.max(8, n.durationBeats * PR_BEAT_W - 2);
+    const y = (PR_HIGH - n.midi) * PR_ROW_H + 1;
+
+    ctx.fillStyle = tr.color || "#38bdf8";
+    ctx.fillRect(x, y, nw, PR_ROW_H - 2);
+    ctx.strokeStyle = "#ffffffaa";
+    ctx.strokeRect(x, y, nw, PR_ROW_H - 2);
+    if (nw > 24) {
+      ctx.fillStyle = "#081018";
+      ctx.font = "bold 9px monospace";
+      ctx.fillText(n.name || midiToName(n.midi), x + 3, y + 9);
+    }
+  }
+}
+
+// Click on Piano Roll to add / erase / audition notes
+els.pianoRollCanvas.addEventListener("click", async (e) => {
+  const tr = getSelectedTrack();
+  if (!tr) return;
+  const rect = els.pianoRollCanvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const midi = PR_HIGH - Math.floor(y / PR_ROW_H);
+  if (midi < PR_LOW || midi > PR_HIGH) return;
+
+  if (x < PR_KEY_W) {
+    // Audition piano key on real sampled instrument!
+    await audio.auditionNote(tr, midi, 0.85, 0.78);
+    return;
+  }
+
+  const rawBeat = (x - PR_KEY_W) / PR_BEAT_W;
+  const snapBeat = Math.floor(rawBeat * 2) / 2; // snap to 8th note
+
+  // Check if clicking an existing note -> delete
+  const hitIdx = tr.notes.findIndex(
+    (n) => n.midi === midi && rawBeat >= n.startBeat && rawBeat <= n.startBeat + n.durationBeats
+  );
+  if (hitIdx >= 0) {
+    tr.notes.splice(hitIdx, 1);
+  } else {
+    const dur = Number(els.noteDurSelect.value) || 1;
+    tr.notes.push({
+      startBeat: snapBeat,
+      durationBeats: dur,
+      midi,
+      name: midiToName(midi),
+      velocity: 0.78,
+    });
+    tr.notes.sort((a, b) => a.startBeat - b.startBeat);
+    await audio.auditionNote(tr, midi, Math.min(1.2, dur * (60 / project.bpm)), 0.78);
+  }
+  renderPianoRoll();
+  renderTracks();
+});
+
+// ---- Console Mixer ----
+function renderMixer() {
+  els.mixerConsole.innerHTML = "";
+  for (const tr of project.tracks) {
+    const strip = document.createElement("div");
+    strip.className = "mix-strip";
+    strip.innerHTML = `
+      <div class="mix-title" style="color:${tr.color}">${tr.name}</div>
+      <div class="mix-sub">${tr.instrument.replace(/_/g, " ")}</div>
+      <label class="mix-fader-wrap"><span>音量 ${Math.round(tr.volume * 100)}%</span><input type="range" min="0" max="1" step="0.01" value="${tr.volume}" data-m="vol" /></label>
+      <label class="mix-fader-wrap"><span>声像 ${tr.pan > 0 ? "R" : tr.pan < 0 ? "L" : "C"}</span><input type="range" min="-1" max="1" step="0.05" value="${tr.pan}" data-m="pan" /></label>
+      <div style="display:flex;gap:6px">
+        <button class="th-mini-btn ${tr.muted ? "m-on" : ""}" data-m="mute">M</button>
+        <button class="th-mini-btn ${tr.solo ? "s-on" : ""}" data-m="solo">S</button>
+      </div>
+    `;
+    strip.querySelector('[data-m="vol"]').addEventListener("input", (e) => {
+      tr.volume = Number(e.target.value);
+      audio.syncTrackMix(project.tracks);
+      strip.querySelector(".mix-fader-wrap span").textContent = `音量 ${Math.round(tr.volume * 100)}%`;
+    });
+    strip.querySelector('[data-m="pan"]').addEventListener("input", (e) => {
+      tr.pan = Number(e.target.value);
+      audio.syncTrackMix(project.tracks);
+    });
+    strip.querySelector('[data-m="mute"]').addEventListener("click", () => {
+      tr.muted = !tr.muted; audio.syncTrackMix(project.tracks); renderTracks(); renderMixer();
+    });
+    strip.querySelector('[data-m="solo"]').addEventListener("click", () => {
+      tr.solo = !tr.solo; audio.syncTrackMix(project.tracks); renderTracks(); renderMixer();
+    });
+    els.mixerConsole.appendChild(strip);
+  }
+
+  // Master Console Strip
+  const master = document.createElement("div");
+  master.className = "mix-strip master";
+  master.innerHTML = `
+    <div class="mix-title" style="color:#38bdf8">MASTER 总线</div>
+    <div class="mix-sub">音乐厅混响 &amp; 拟人度</div>
+    <label class="mix-fader-wrap"><span>总音量</span><input type="range" min="0" max="1" step="0.01" value="${project.masterVolume}" id="mVol" /></label>
+    <label class="mix-fader-wrap"><span>音乐厅混响</span><input type="range" min="0" max="0.8" step="0.01" value="${project.masterReverb}" id="mRev" /></label>
+    <label class="mix-fader-wrap"><span>拟人呼吸感</span><input type="range" min="0" max="1" step="0.05" value="${project.humanize}" id="mHum" /></label>
+  `;
+  master.querySelector("#mVol").addEventListener("input", (e) => {
+    project.masterVolume = Number(e.target.value);
+    audio.setMasterVolume(project.masterVolume);
+  });
+  master.querySelector("#mRev").addEventListener("input", (e) => {
+    project.masterReverb = Number(e.target.value);
+    audio.setMasterReverb(project.masterReverb);
+  });
+  master.querySelector("#mHum").addEventListener("change", async (e) => {
+    project.humanize = Number(e.target.value);
+    await refreshAllFollowingTracks();
+  });
+  els.mixerConsole.appendChild(master);
+}
+
+// ---- Chord Assistant & Classic Progressions ----
+function renderHarmonyAssistant() {
+  els.classicProgGrid.innerHTML = "";
+  for (const prog of CLASSIC_PROGRESSIONS) {
+    const card = document.createElement("button");
+    card.className = "prog-card";
+    card.innerHTML = `
+      <div class="prog-name">${prog.name}</div>
+      <div class="prog-desc">${prog.desc}</div>
+      <div class="prog-chords">${prog.chords.join(" · ")}</div>
+    `;
+    card.addEventListener("click", async () => {
+      project.totalBars = prog.chords.length;
+      project.keyLabel = prog.key;
+      project.chordTrack = prog.chords.map((sym, i) => ({ bar: i, lengthBars: 1, symbol: sym }));
+      syncTopControls();
+      renderGlobalLanes();
+      await refreshAllFollowingTracks();
+      setStatus(`已套用「${prog.name}」到全局和弦轨，所有跟随声部已用 music21 自动重配！`, "#38bdf8");
+    });
+    els.classicProgGrid.appendChild(card);
+  }
+
+  els.humOptionsGrid.innerHTML = "";
+  for (const opt of humOptions) {
+    const card = document.createElement("button");
+    card.className = "prog-card";
+    card.innerHTML = `
+      <div class="prog-name">✨ ${opt.name}</div>
+      <div class="prog-desc">${opt.desc}</div>
+      <div class="prog-chords">${opt.chords.map((c) => c.symbol).join(" · ")}</div>
+    `;
+    card.addEventListener("click", async () => {
+      project.chordTrack = structuredClone(opt.chords);
+      project.totalBars = Math.max(4, opt.chords.length);
+      syncTopControls();
+      renderGlobalLanes();
+      await refreshAllFollowingTracks();
+      setStatus(`已为你的哼唱套用「${opt.name}」和声方案！`, "#34d399");
+    });
+    els.humOptionsGrid.appendChild(card);
+  }
+}
+
+// ---- Chord Picker Popover ----
+function openChordPopover(idx) {
+  editingChordIndex = idx;
+  const ch = project.chordTrack[idx];
+  els.cpTitle.textContent = `编辑第 ${ch.bar + 1} 小节和弦（全局跟随）`;
+  els.cpInput.value = ch.symbol;
+  els.chordPopover.classList.remove("hidden");
+  els.cpInput.focus();
+}
+
+async function commitChordEdit(sym) {
+  if (editingChordIndex < 0) return;
+  project.chordTrack[editingChordIndex].symbol = sym.trim() || "C";
+  els.chordPopover.classList.add("hidden");
+  renderGlobalLanes();
+  await refreshAllFollowingTracks();
+  setStatus(`第 ${editingChordIndex + 1} 小节和弦已改为 ${sym} · 跟随轨已平滑重配声部`, "#38bdf8");
+}
+
+els.cpClose.addEventListener("click", () => els.chordPopover.classList.add("hidden"));
+els.cpApply.addEventListener("click", () => commitChordEdit(els.cpInput.value));
+els.cpInput.addEventListener("keydown", (e) => { if (e.key === "Enter") commitChordEdit(els.cpInput.value); });
+
+for (const sym of QUICK_CHORDS) {
+  const b = document.createElement("button");
+  b.className = "cp-chip";
+  b.textContent = sym;
+  b.addEventListener("click", () => commitChordEdit(sym));
+  els.cpQuick.appendChild(b);
+}
+
+// ---- Playhead UI Sync ----
+function updatePlayheads(beat, playing) {
+  const bar = Math.floor(beat / project.beatsPerBar) + 1;
+  const beatInBar = Math.floor(beat % project.beatsPerBar) + 1;
+  els.lcdPos.textContent = `${String(bar).padStart(2, "0")}.${beatInBar}`;
+
+  const pct = (beat / (project.totalBars * project.beatsPerBar)) * 100;
+  document.querySelectorAll(".playhead-line").forEach((el) => {
+    el.style.left = `${pct}%`;
+  });
+
+  if (!playing) {
+    els.btnPlay.textContent = "▶ 播放";
+    els.btnPlay.classList.remove("playing");
+  }
+}
+
+// ---- Hum-to-Score (WavMicRecorder -> librosa.pyin + music21) ----
+const wavRecorder = new WavMicRecorder((lvl) => {
+  if (wavRecorder.isRecording) {
+    els.statusDot.style.background = lvl > 0.15 ? "#f43f5e" : "#f59e0b";
+  }
+});
+
+async function submitAudioToHumToScore(blob, filename = "hum.wav") {
+  setStatus("正在用 librosa.pyin 提取哼唱音高 & music21 判调配和声...", "#f59e0b");
+  const fd = new FormData();
+  fd.append("file", blob, filename);
+  fd.append("bpm", String(project.bpm));
+  fd.append("beats_per_bar", String(project.beatsPerBar));
+
+  try {
+    const res = await fetch("/api/hum-to-score", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      setStatus(data.message || data.detail || "未识别到清晰哼唱旋律", "#f43f5e");
+      return;
+    }
+
+    // Write melody into melody track (or selected non-following track)
+    let target = project.tracks.find((t) => t.texture === "free") || getSelectedTrack();
+    target.notes = data.notes;
+    target.muted = false;
+    selectedTrackId = target.id;
+
+    // Auto-apply Romantic harmonization to Chord Track & store all 4 options
+    project.keyLabel = data.detected_key.label;
+    humOptions = data.harmonizations || [];
+    const defaultOpt = humOptions[1] || humOptions[0];
+    if (defaultOpt) {
+      project.chordTrack = structuredClone(defaultOpt.chords);
+      project.totalBars = Math.max(4, defaultOpt.chords.length);
+    }
+
+    // Ensure at least one accompaniment track is unmuted so the user hears rich harmonization!
+    const accomp = project.tracks.find((t) => t.followChords);
+    if (accomp) accomp.muted = false;
+
+    syncTopControls();
+    renderGlobalLanes();
+    await refreshAllFollowingTracks();
+    renderHarmonyAssistant();
+    els.humSummaryText.textContent = `已识别你的哼唱：${data.notes.length} 个音符 · 判调 ${data.detected_key.label}（置信度 ${data.detected_key.confidence}）。已自动套用「${defaultOpt?.name}」，可随时点击下方卡片切换其他 3 套和声！`;
+    setStatus(`✨ 哼唱作曲完成！判调 ${data.detected_key.label}，已自动生成和弦轨与伴奏声部`, "#34d399");
+  } catch (err) {
+    setStatus(`哼唱分析失败：${err.message}`, "#f43f5e");
+  }
+}
+
+els.btnHumRecord.addEventListener("click", async () => {
+  if (!wavRecorder.isRecording) {
+    try {
+      await wavRecorder.start();
+      els.btnHumRecord.classList.add("recording");
+      els.btnHumRecord.textContent = "■ 停止并自动配和声";
+      setStatus("正在录制你的哼唱... 自由哼 2–8 秒，停止后 librosa + music21 自动判调并配好钢琴/弦乐和声！", "#f43f5e");
+    } catch (err) {
+      setStatus(`无法打开麦克风：${err.message}`, "#f43f5e");
+    }
+  } else {
+    const wavBlob = wavRecorder.stop();
+    els.btnHumRecord.classList.remove("recording");
+    els.btnHumRecord.textContent = "● 哼唱作曲";
+    await submitAudioToHumToScore(wavBlob, "hum-recording.wav");
+  }
+});
+
+els.humFileInput.addEventListener("change", async () => {
+  const f = els.humFileInput.files?.[0];
+  if (!f) return;
+  await submitAudioToHumToScore(f, f.name);
+  els.humFileInput.value = "";
+});
+
+// ---- Natural Language Arranger Commands ----
+async function executeNaturalCommand(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return;
+
+  // Add instrument track
+  const addMap = [
+    [/大提琴|cello/, "独奏大提琴", "cello", "cello_counterpoint"],
+    [/小提琴|violin/, "独奏小提琴", "violin", "strings_sustained"],
+    [/弦乐|string/, "交响弦乐合奏", "string_ensemble_1", "strings_sustained"],
+    [/古筝|koto/, "东方古筝", "koto", "pentatonic_flow"],
+    [/竖琴|harp/, "交响竖琴", "orchestral_harp", "classical_arpeggio"],
+    [/吉他|guitar/, "古典尼龙吉他", "acoustic_guitar_nylon", "guitar_fingerstyle"],
+    [/长笛|flute/, "银笛", "flute", "free"],
+    [/钢片琴|celesta/, "钢片琴", "celesta", "classical_arpeggio"],
+    [/圆号|horn/, "交响圆号", "french_horn", "strings_sustained"],
+    [/钢琴|piano/, "三角钢琴", "acoustic_grand_piano", "chopin_nocturne"],
+  ];
+
+  if (/加|添加|新增|来一把|来一架/.test(s)) {
+    for (const [re, name, inst, tex] of addMap) {
+      if (re.test(s)) {
+        await addNewTrack(name, inst, tex, tex !== "free");
+        setStatus(`已为你添加真实采样轨道「${name}」并自动跟随和弦轨！`, "#38bdf8");
+        return;
+      }
+    }
+  }
+
+  // Texture switch on selected or first follow track
+  const texMap = [
+    [/肖邦|夜曲/, "chopin_nocturne", "肖邦式夜曲伴奏"],
+    [/阿尔贝蒂|莫扎特/, "alberti_bass", "莫扎特阿尔贝蒂低音"],
+    [/琶音|流动/, "classical_arpeggio", "古典流动琶音"],
+    [/指弹|吉他/, "guitar_fingerstyle", "原声吉他分解指弹"],
+    [/爵士/, "jazz_voicing", "原声爵士切分和声"],
+    [/五声|古风/, "pentatonic_flow", "东方五声散板拨弦"],
+    [/柱式|温暖/, "block_warm", "温暖踏板柱式和弦"],
+  ];
+  for (const [re, tex, label] of texMap) {
+    if (re.test(s)) {
+      const tr = project.tracks.find((t) => t.id === selectedTrackId && t.followChords) || project.tracks.find((t) => t.followChords);
+      if (tr) {
+        tr.texture = tex;
+        await refreshFollowTrack(tr);
+        renderTracks();
+        renderPianoRoll();
+        setStatus(`已将「${tr.name}」织体改为「${label}」`, "#38bdf8");
+        return;
+      }
+    }
+  }
+
+  // Time signature
+  if (/3\/4|三拍|华尔兹/.test(s)) {
+    project.beatsPerBar = 3;
+    syncTopControls();
+    renderGlobalLanes();
+    await refreshAllFollowingTracks();
+    setStatus("已切换为 3/4 华尔兹拍号，所有声部已重新编排！", "#38bdf8");
+    return;
+  }
+  if (/6\/8|六八/.test(s)) {
+    project.beatsPerBar = 6;
+    syncTopControls();
+    renderGlobalLanes();
+    await refreshAllFollowingTracks();
+    setStatus("已切换为 6/8 抒情拍号！", "#38bdf8");
+    return;
+  }
+  if (/4\/4|四拍/.test(s)) {
+    project.beatsPerBar = 4;
+    syncTopControls();
+    renderGlobalLanes();
+    await refreshAllFollowingTracks();
+    setStatus("已切换为 4/4 常规拍号！", "#38bdf8");
+    return;
+  }
+
+  // Classic progression switch
+  for (const prog of CLASSIC_PROGRESSIONS) {
+    if (s.includes(prog.name.slice(0, 2).toLowerCase()) || (prog.id === "hisaishi" && /久石让|清新|动漫/.test(s)) || (prog.id === "canon" && /卡农/.test(s)) || (prog.id === "cinematic_epic" && /史诗|电影/.test(s))) {
+      project.chordTrack = prog.chords.map((sym, i) => ({ bar: i, lengthBars: 1, symbol: sym }));
+      project.totalBars = prog.chords.length;
+      project.keyLabel = prog.key;
+      syncTopControls();
+      renderGlobalLanes();
+      await refreshAllFollowingTracks();
+      setStatus(`已将全局和弦轨换成「${prog.name}」，所有乐器已跟随重配！`, "#38bdf8");
+      return;
+    }
+  }
+
+  if (/慢|温柔|舒缓/.test(s)) {
+    project.bpm = Math.max(52, project.bpm - 10);
+    syncTopControls();
+    setStatus(`速度放慢至 ${project.bpm} BPM，更有呼吸感`, "#34d399");
+    return;
+  }
+  if (/快|激动|提速/.test(s)) {
+    project.bpm = Math.min(160, project.bpm + 12);
+    syncTopControls();
+    setStatus(`速度提升至 ${project.bpm} BPM`, "#34d399");
+    return;
+  }
+
+  setStatus(`提示：可尝试「加一把大提琴」「改成3/4华尔兹」「左手换成阿尔贝蒂低音」「换成久石让和弦」「加一把古筝」`, "#f59e0b");
+}
+
+els.btnRunCmd.addEventListener("click", () => { executeNaturalCommand(els.cmdInput.value); els.cmdInput.value = ""; });
+els.cmdInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { executeNaturalCommand(els.cmdInput.value); els.cmdInput.value = ""; } });
+
+// ---- Add Track ----
+async function addNewTrack(name = "新增弦乐轨", instrument = "string_ensemble_1", texture = "strings_sustained", followChords = true) {
+  const tr = {
+    id: `t_${Math.random().toString(36).slice(2, 8)}`,
+    name,
+    instrument,
+    texture,
+    followChords,
+    color: TRACK_COLORS[project.tracks.length % TRACK_COLORS.length],
+    volume: 0.72,
+    pan: 0,
+    muted: false,
+    solo: false,
+    notes: [],
+  };
+  project.tracks.push(tr);
+  selectedTrackId = tr.id;
+  if (followChords) await refreshFollowTrack(tr);
+  renderTracks();
+  renderPianoRoll();
+  renderMixer();
+}
+
+els.btnAddTrack.addEventListener("click", () => addNewTrack("新乐器声部", "orchestral_harp", "classical_arpeggio", true));
+
+// ---- Transport & Dock Event Bindings ----
+els.btnPlay.addEventListener("click", async () => {
+  if (audio.isPlaying) {
+    audio.stop(false);
+    els.btnPlay.textContent = "▶ 播放";
+    els.btnPlay.classList.remove("playing");
+  } else {
+    els.btnPlay.textContent = "⏳ 加载采样...";
+    await audio.play();
+    els.btnPlay.textContent = "❚❚ 暂停";
+    els.btnPlay.classList.add("playing");
+  }
+});
+
+els.btnRewind.addEventListener("click", () => {
+  audio.playheadBeat = 0;
+  audio.scheduledUpToBeat = -0.001;
+  updatePlayheads(0, audio.isPlaying);
+});
+
+els.btnLoop.addEventListener("click", () => {
+  audio.loop = !audio.loop;
+  els.btnLoop.classList.toggle("active", audio.loop);
+});
+
+els.btnMetro.addEventListener("click", () => {
+  audio.metronome = !audio.metronome;
+  els.btnMetro.classList.toggle("active", audio.metronome);
+});
+
+els.bpmInput.addEventListener("change", () => {
+  project.bpm = Math.max(45, Math.min(180, Number(els.bpmInput.value) || 80));
+  audio.bpm = project.bpm;
+});
+
+els.timeSigSelect.addEventListener("change", async () => {
+  project.beatsPerBar = Number(els.timeSigSelect.value) || 4;
+  syncTopControls();
+  renderGlobalLanes();
+  await refreshAllFollowingTracks();
+});
+
+els.barsSelect.addEventListener("change", async () => {
+  const nb = Number(els.barsSelect.value) || 8;
+  project.totalBars = nb;
+  // Expand or trim chordTrack cleanly
+  const newChords = [];
+  for (let i = 0; i < nb; i++) {
+    const existing = project.chordTrack[i % project.chordTrack.length];
+    newChords.push({ bar: i, lengthBars: 1, symbol: existing ? existing.symbol : "C" });
+  }
+  project.chordTrack = newChords;
+  project.arranger = [{ name: "整曲段落", bar: 0, lengthBars: nb, color: "#60a5fa" }];
+  syncTopControls();
+  renderGlobalLanes();
+  await refreshAllFollowingTracks();
+});
+
+els.btnRegenTrack.addEventListener("click", async () => {
+  const tr = getSelectedTrack();
+  if (!tr) return;
+  if (tr.texture === "free") tr.texture = "classical_arpeggio";
+  tr.followChords = true;
+  await refreshFollowTrack(tr);
+  renderTracks();
+  renderPianoRoll();
+  setStatus(`已按顶部和弦轨重新生成「${tr.name}」`, "#38bdf8");
+});
+
+els.btnClearTrack.addEventListener("click", () => {
+  const tr = getSelectedTrack();
+  if (!tr) return;
+  tr.notes = [];
+  renderPianoRoll();
+  renderTracks();
+});
+
+els.btnExportMidi.addEventListener("click", async () => {
+  setStatus("正在用 mido 生成多轨标准 MIDI（可直接拖入 Studio One / Cubase / MuseScore）...", "#38bdf8");
+  try {
+    const res = await fetch("/api/export-midi", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: project.title,
+        bpm: project.bpm,
+        beatsPerBar: project.beatsPerBar,
+        tracks: project.tracks,
+      }),
+    });
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "harmony-studio-multitrack.mid";
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatus("✓ 已导出多轨标准 MIDI 文件（harmony-studio-multitrack.mid）", "#34d399");
+  } catch (err) {
+    setStatus(`导出 MIDI 失败：${err.message}`, "#f43f5e");
+  }
+});
+
+// Dock Tabs
+document.querySelectorAll(".dock-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll(".dock-tab").forEach((t) => t.classList.remove("active"));
+    document.querySelectorAll(".dock-pane").forEach((p) => p.classList.remove("active"));
+    tab.classList.add("active");
+    document.getElementById(`pane-${tab.dataset.tab}`)?.classList.add("active");
+  });
+});
+
+// Populate template selector
+Object.values(PROJECT_TEMPLATES).forEach((tpl) => {
+  const opt = document.createElement("option");
+  opt.value = tpl.id;
+  opt.textContent = tpl.name;
+  els.templateSelect.appendChild(opt);
+});
+els.templateSelect.addEventListener("change", () => loadTemplate(els.templateSelect.value));
+
+// Spacebar play/pause (when not typing)
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
+    e.preventDefault();
+    els.btnPlay.click();
+  }
+});
+
+// ---- 10-Plugin Studio One FX Rack UI ----
+const fxUiState = {
+  pro_eq:       { enabled: true,  low: 1.5, mid: 0, high: 1.5 },
+  compressor:   { enabled: true,  threshold: -16, ratio: 3.5 },
+  open_air:     { enabled: true,  space: "hall", mix: 0.3 },
+  analog_delay: { enabled: false, time: 0.34, feedback: 0.32, mix: 0.18 },
+  chorus:       { enabled: false, rate: 1.1, depth: 0.45, mix: 0.28 },
+  phaser:       { enabled: false, rate: 0.6, depth: 0.6, mix: 0.32 },
+  tape_drive:   { enabled: false, drive: 0.28, tone: 5200 },
+  lofi_tone:    { enabled: false, cutoff: 2400, warmth: 0.45 },
+  tremolo:      { enabled: false, rate: 3.5, depth: 0.4 },
+  limiter:      { enabled: true,  ceiling: -2 },
+};
+
+const FX_PRESETS = {
+  concert: {
+    pro_eq: { enabled: true, low: 1.5, mid: 0, high: 2 },
+    compressor: { enabled: true, threshold: -18, ratio: 3 },
+    open_air: { enabled: true, space: "hall", mix: 0.38 },
+    analog_delay: { enabled: false }, chorus: { enabled: false }, phaser: { enabled: false },
+    tape_drive: { enabled: false }, lofi_tone: { enabled: false }, tremolo: { enabled: false },
+  },
+  dreamy: {
+    pro_eq: { enabled: true, low: 0, mid: -1, high: 3 },
+    open_air: { enabled: true, space: "cathedral", mix: 0.56 },
+    analog_delay: { enabled: true, time: 0.42, feedback: 0.44, mix: 0.3 },
+    chorus: { enabled: true, rate: 0.8, depth: 0.6, mix: 0.38 },
+    phaser: { enabled: false }, tape_drive: { enabled: false }, lofi_tone: { enabled: false },
+  },
+  vintage: {
+    pro_eq: { enabled: true, low: 2.5, mid: 1, high: -3 },
+    open_air: { enabled: true, space: "room", mix: 0.24 },
+    tape_drive: { enabled: true, drive: 0.42, tone: 3600 },
+    lofi_tone: { enabled: true, cutoff: 2200, warmth: 0.6 },
+    chorus: { enabled: true, rate: 0.6, depth: 0.35, mix: 0.2 },
+    analog_delay: { enabled: false }, phaser: { enabled: false },
+  },
+  psychedelic: {
+    open_air: { enabled: true, space: "plate", mix: 0.42 },
+    analog_delay: { enabled: true, time: 0.36, feedback: 0.52, mix: 0.36 },
+    phaser: { enabled: true, rate: 0.8, depth: 0.85, mix: 0.52 },
+    tremolo: { enabled: true, rate: 4.0, depth: 0.42 },
+    lofi_tone: { enabled: false },
+  },
+  clean: {
+    pro_eq: { enabled: false }, compressor: { enabled: true, threshold: -14, ratio: 2.5 },
+    open_air: { enabled: true, space: "room", mix: 0.14 },
+    analog_delay: { enabled: false }, chorus: { enabled: false }, phaser: { enabled: false },
+    tape_drive: { enabled: false }, lofi_tone: { enabled: false }, tremolo: { enabled: false },
+  },
+};
+
+function renderFxRack() {
+  if (!els.fxRackGrid) return;
+  els.fxRackGrid.innerHTML = "";
+  for (const fx of FX_CATALOG) {
+    const st = fxUiState[fx.id];
+    const card = document.createElement("div");
+    card.className = `fx-unit ${st.enabled ? "on" : ""}`;
+    card.style.setProperty("--fx-color", fx.color);
+
+    let bodyHtml = "";
+    if (fx.spaces) {
+      const opts = fx.spaces
+        .map((sp) => `<option value="${sp.id}" ${sp.id === st.space ? "selected" : ""}>${sp.label}</option>`)
+        .join("");
+      bodyHtml += `<select class="s1-select" data-fxspace="${fx.id}">${opts}</select>`;
+    }
+    for (const p of fx.params) {
+      bodyHtml += `
+        <label class="fx-param">
+          <span>${p.label}</span>
+          <input type="range" min="${p.min}" max="${p.max}" step="${p.step}" value="${st[p.key]}" data-fx="${fx.id}" data-key="${p.key}" />
+          <em>${st[p.key]}${p.unit}</em>
+        </label>`;
+    }
+
+    card.innerHTML = `
+      <div class="fx-unit-head">
+        <div>
+          <div class="fx-unit-title">${fx.name}</div>
+          <div class="fx-unit-tag">${fx.tag}</div>
+        </div>
+        <button class="fx-power" data-fxpower="${fx.id}">${st.enabled ? "ON" : "OFF"}</button>
+      </div>
+      ${bodyHtml}
+    `;
+
+    card.querySelector(`[data-fxpower="${fx.id}"]`).addEventListener("click", async () => {
+      await audio.ensureContext();
+      st.enabled = !st.enabled;
+      audio.updateFx(fx.id, { enabled: st.enabled });
+      renderFxRack();
+      setStatus(`效果器 ${fx.name} 已${st.enabled ? "开启" : "旁通"}`, "#38bdf8");
+    });
+
+    const spaceSel = card.querySelector(`[data-fxspace="${fx.id}"]`);
+    if (spaceSel) {
+      spaceSel.addEventListener("change", async () => {
+        await audio.ensureContext();
+        st.space = spaceSel.value;
+        audio.updateFx(fx.id, { space: st.space });
+      });
+    }
+
+    card.querySelectorAll("input[data-fx]").forEach((inp) => {
+      inp.addEventListener("input", async () => {
+        await audio.ensureContext();
+        const k = inp.dataset.key;
+        const val = Number(inp.value);
+        st[k] = val;
+        const meta = fx.params.find((x) => x.key === k);
+        inp.nextElementSibling.textContent = `${val}${meta?.unit || ""}`;
+        audio.updateFx(fx.id, { [k]: val });
+      });
+    });
+
+    els.fxRackGrid.appendChild(card);
+  }
+}
+
+document.querySelectorAll("[data-fxpreset]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    await audio.ensureContext();
+    const preset = FX_PRESETS[btn.dataset.fxpreset];
+    if (!preset) return;
+    for (const [id, patch] of Object.entries(preset)) {
+      Object.assign(fxUiState[id], patch);
+      audio.updateFx(id, fxUiState[id]);
+    }
+    renderFxRack();
+    setStatus(`已切换效果器机架预设：${btn.textContent.trim()}`, "#38bdf8");
+  });
+});
+
+// ---- Auto-Tune Pro Vocal Studio ----
+let lastAutotunedBlob = null;
+const atRecorder = new WavMicRecorder();
+
+els.atStrength.addEventListener("input", () => {
+  els.atStrengthVal.textContent = `${Math.round(Number(els.atStrength.value) * 100)}%`;
+});
+els.atHumanize.addEventListener("input", () => {
+  els.atHumanizeVal.textContent = `${Math.round(Number(els.atHumanize.value) * 100)}%`;
+});
+
+els.btnAtHardPreset.addEventListener("click", () => {
+  els.atStrength.value = "1";
+  els.atHumanize.value = "0.02";
+  els.atStrengthVal.textContent = "100%";
+  els.atHumanizeVal.textContent = "2%";
+  els.atStatusText.textContent = "已设为「⚡ 硬核电音 (T-Pain)」模式：极速锁音到音阶，电音感拉满。";
+});
+
+els.btnAtNaturalPreset.addEventListener("click", () => {
+  els.atStrength.value = "0.76";
+  els.atHumanize.value = "0.42";
+  els.atStrengthVal.textContent = "76%";
+  els.atHumanizeVal.textContent = "42%";
+  els.atStatusText.textContent = "已设为「🎤 自然人声精修」模式：柔和修准跑调，保留呼吸与自然颤音。";
+});
+
+function drawAutotuneContour(contour) {
+  const canvas = els.atCanvas;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = "rgba(255,255,255,0.06)";
+  for (let i = 1; i < 5; i++) {
+    const y = (h / 5) * i;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  if (!contour?.length) return;
+  const minF = 90; const maxF = 700;
+  const mapY = (f) => h - 12 - (Math.log2(f / minF) / Math.log2(maxF / minF)) * (h - 24);
+
+  // Original pitch (dashed slate)
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = "#94a3b8";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  let down = false;
+  contour.forEach((pt, idx) => {
+    const x = (idx / Math.max(1, contour.length - 1)) * w;
+    if (pt.orig && pt.orig >= minF && pt.orig <= maxF) {
+      const y = mapY(pt.orig);
+      if (!down) { ctx.moveTo(x, y); down = true; } else ctx.lineTo(x, y);
+    } else down = false;
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // Auto-Tuned pitch (solid bright blue)
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  down = false;
+  contour.forEach((pt, idx) => {
+    const x = (idx / Math.max(1, contour.length - 1)) * w;
+    if (pt.tuned && pt.tuned >= minF && pt.tuned <= maxF) {
+      const y = mapY(pt.tuned);
+      if (!down) { ctx.moveTo(x, y); down = true; } else ctx.lineTo(x, y);
+    } else down = false;
+  });
+  ctx.stroke();
+}
+
+async function runAutotuneUpload(blob, filename = "vocal.wav") {
+  els.atStatusText.textContent = "⏳ 正在进行 librosa Auto-Tune 音高逐帧修音...";
+  const fd = new FormData();
+  fd.append("file", blob, filename);
+  fd.append("tonic", els.atTonic.value);
+  fd.append("scale", els.atScale.value);
+  fd.append("strength", els.atStrength.value);
+  fd.append("humanize", els.atHumanize.value);
+
+  try {
+    const res = await fetch("/api/autotune", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.detail || "Auto-Tune 失败");
+
+    const bin = atob(data.audio_base64_wav);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    lastAutotunedBlob = new Blob([bytes], { type: "audio/wav" });
+
+    drawAutotuneContour(data.contour);
+    els.btnAtPlay.disabled = false;
+    els.btnAtDownload.disabled = false;
+    els.atStatusText.textContent = `✓ 修音完成（${data.duration_sec}s · ${data.tonic} ${data.scale}）！点击「▶ 播放修音结果」可听经过 10 款效果器机架处理的成音。`;
+    setStatus(`🎯 Auto-Tune 修音完成（${data.tonic} ${data.scale}）`, "#34d399");
+  } catch (err) {
+    els.atStatusText.textContent = `Auto-Tune 失败：${err.message}`;
+  }
+}
+
+els.btnAtRecord.addEventListener("click", async () => {
+  if (!atRecorder.isRecording) {
+    try {
+      await atRecorder.start();
+      els.btnAtRecord.classList.add("recording");
+      els.btnAtRecord.textContent = "■ 停止并立即修音";
+      els.atStatusText.textContent = "正在录制你的干声... 唱完后点停止，立即自动 Auto-Tune！";
+    } catch (err) {
+      els.atStatusText.textContent = `麦克风失败：${err.message}`;
+    }
+  } else {
+    const wav = atRecorder.stop();
+    els.btnAtRecord.classList.remove("recording");
+    els.btnAtRecord.textContent = "● 录制人声修音";
+    await runAutotuneUpload(wav, "vocal-rec.wav");
+  }
+});
+
+els.atFileInput.addEventListener("change", async () => {
+  const f = els.atFileInput.files?.[0];
+  if (!f) return;
+  await runAutotuneUpload(f, f.name);
+  els.atFileInput.value = "";
+});
+
+els.btnAtPlay.addEventListener("click", async () => {
+  if (!lastAutotunedBlob) return;
+  await audio.playAudioBlobThroughFx(lastAutotunedBlob);
+  setStatus("▶ 正在通过 10 款效果器机架回放 Auto-Tune 修音人声", "#38bdf8");
+});
+
+els.btnAtDownload.addEventListener("click", () => {
+  if (!lastAutotunedBlob) return;
+  const url = URL.createObjectURL(lastAutotunedBlob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `autotuned-${els.atTonic.value}-${els.atScale.value}.wav`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// ---- 128 GM Instrument & SoundFont Browser ----
+function renderInstrumentBrowser(filter = "") {
+  if (!els.browserGrid) return;
+  const q = filter.trim().toLowerCase();
+  const list = ALL_GM_INSTRUMENTS.filter((name) => !q || name.toLowerCase().includes(q));
+  els.browserCount.textContent = `匹配 ${list.length} / ${ALL_GM_INSTRUMENTS.length} 种 MusyngKite SoundFont 真实乐器`;
+  els.browserGrid.innerHTML = "";
+
+  for (const id of list) {
+    const curated = INSTRUMENTS.find((x) => x.id === id);
+    const display = curated ? curated.name : id.replace(/_/g, " ");
+    const card = document.createElement("div");
+    card.className = "inst-card";
+    card.innerHTML = `
+      <span class="inst-card-name" title="${id}">${display}</span>
+      <div class="inst-card-btns">
+        <button class="inst-mini" data-b="apply">替换当前</button>
+        <button class="inst-mini" data-b="add">+新轨</button>
+      </div>
+    `;
+    card.querySelector('[data-b="apply"]').addEventListener("click", async () => {
+      const tr = getSelectedTrack();
+      if (!tr) return;
+      tr.instrument = id;
+      await audio.ensureSampler(tr).catch(() => {});
+      renderTracks();
+      renderMixer();
+      setStatus(`已将「${tr.name}」音色切换为 ${display}`, "#38bdf8");
+    });
+    card.querySelector('[data-b="add"]').addEventListener("click", async () => {
+      await addNewTrack(display.slice(0, 14), id, "classical_arpeggio", true);
+      setStatus(`已从 128 乐器库新建轨道：${display}`, "#34d399");
+    });
+    els.browserGrid.appendChild(card);
+  }
+}
+
+els.browserSearch.addEventListener("input", () => renderInstrumentBrowser(els.browserSearch.value));
+
+// ---- Init ----
+renderFxRack();
+renderInstrumentBrowser();
+renderHarmonyAssistant();
+loadTemplate("chopin_nocturne");

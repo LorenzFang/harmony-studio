@@ -1,0 +1,48 @@
+name: Harmony Studio CI & Backup
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system audio libraries
+        run: sudo apt-get update && sudo apt-get install -y libsndfile1
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt httpx
+
+      - name: Run Harmony Studio backend tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Syntax check frontend modules
+        run: node --check static/app.js && node --check static/fx-rack.js && node --check static/sampler-engine.js && node --check static/daw-templates.js
+
+      - name: Archive build artifact backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: harmony-studio-backup-${{ github.sha }}
+          path: |
+            server.py
+            requirements.txt
+            README.md
+            static/
+            tests/
+          retention-days: 30
