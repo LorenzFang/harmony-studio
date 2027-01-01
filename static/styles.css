@@ -307,13 +307,60 @@ body {
   border-top: 2px solid var(--blue);
   color: #e0f2fe;
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  line-height: 1.15;
+  padding: 2px 4px;
   cursor: pointer;
   transition: 0.12s ease;
+}
+
+.chord-roman {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #93c5fd;
+  opacity: 0.88;
+}
+
+.theory-badge {
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: #6ee7b7;
+  white-space: nowrap;
+}
+.theory-badge.warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.ai-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-field input {
+  background: #11141b;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--text);
+  font-size: 12px;
 }
 
 .chord-block:hover { background: #31435f; }

@@ -92,7 +92,19 @@ const els = {
   smpStatusText: document.getElementById("smpStatusText"),
   btnAutoChop: document.getElementById("btnAutoChop"),
   mpcGrid: document.getElementById("mpcGrid"),
+  btnAiBrain: document.getElementById("btnAiBrain"),
+  theoryBadge: document.getElementById("theoryBadge"),
+  aiModal: document.getElementById("aiModal"),
+  aiClose: document.getElementById("aiClose"),
+  aiStatusNote: document.getElementById("aiStatusNote"),
+  aiProvider: document.getElementById("aiProvider"),
+  aiApiKey: document.getElementById("aiApiKey"),
+  aiBaseUrl: document.getElementById("aiBaseUrl"),
+  aiModel: document.getElementById("aiModel"),
+  aiSave: document.getElementById("aiSave"),
 };
+
+let latestTheory = null;
 
 // DAW Project State
 let project = {
@@ -151,6 +163,50 @@ async function refreshAllFollowingTracks() {
   await Promise.all(project.tracks.filter((t) => t.followChords).map((t) => refreshFollowTrack(t)));
   renderTracks();
   renderPianoRoll();
+  await refreshTheoryAudit();
+  syncLiveStateToServer();
+}
+
+async function refreshTheoryAudit() {
+  try {
+    const res = await fetch("/api/theory/audit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chordTrack: project.chordTrack,
+        tracks: project.tracks,
+        keyLabel: project.keyLabel,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok && data.theory) {
+      applyTheoryBadge(data.theory);
+    }
+  } catch {}
+}
+
+function applyTheoryBadge(theory) {
+  latestTheory = theory;
+  if (!els.theoryBadge) return;
+  const warn = !theory.rigorous || theory.range_issues?.length > 0;
+  els.theoryBadge.classList.toggle("warn", warn);
+  els.theoryBadge.textContent = `乐理 ${theory.voice_leading_score}分 · ${theory.cadence.split(" ")[0]}${theory.range_issues?.length ? " · ⚠音域越界" : " ✓"}`;
+  els.theoryBadge.title = [
+    `调性: ${theory.key}`,
+    `终止式: ${theory.cadence}`,
+    `声部连接平滑度: ${theory.voice_leading_score}% (均跳 ${theory.avg_voice_leap_semitones} 半音)`,
+    `平行五/八度: ${theory.parallel_5th_8th_count}`,
+    ...(theory.range_issues || ["所有声部均在真实乐器演奏音域内"]),
+  ].join("\n");
+  renderGlobalLanes();
+}
+
+function syncLiveStateToServer() {
+  fetch("/api/live/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(project),
+  }).catch(() => {});
 }
 
 // ---- Load Project Template ----
@@ -221,14 +277,16 @@ function renderGlobalLanes() {
     els.arrangerLane.appendChild(el);
   }
 
-  // Chord Track (Studio One signature clickable chord blocks)
+  // Chord Track (Studio One signature clickable chord blocks + music21 Roman Numerals)
   els.chordLane.innerHTML = "";
+  const romanMap = new Map((latestTheory?.roman_analysis || []).map((r) => [r.bar, r]));
   project.chordTrack.forEach((ch, idx) => {
     const el = document.createElement("button");
     el.className = "chord-block";
     el.style.flex = `${ch.lengthBars} 0 0`;
-    el.textContent = ch.symbol;
-    el.title = `点击修改第 ${ch.bar + 1} 小节和弦（所有开启跟随的轨道会自动重配声部）`;
+    const rInfo = romanMap.get(ch.bar);
+    el.innerHTML = `<span>${ch.symbol}</span>${rInfo ? `<span class="chord-roman">${rInfo.roman} · ${rInfo.function.slice(-1)}</span>` : ""}`;
+    el.title = `第 ${ch.bar + 1} 小节: ${ch.symbol}${rInfo ? ` (${rInfo.roman} / ${rInfo.function})` : ""} · 点击修改，所有跟随轨道自动重配`;
     el.addEventListener("click", () => openChordPopover(idx));
     els.chordLane.appendChild(el);
   });
@@ -754,113 +812,113 @@ els.humFileInput.addEventListener("change", async () => {
   els.humFileInput.value = "";
 });
 
-// ---- Natural Language Arranger Commands ----
+// ---- Universal AI Conductor (Zero Enumeration! Calls LLM + music21 Atomic Ops) ----
+async function applyConductorPayload(data) {
+  if (data.project) {
+    project = data.project;
+    if (!project.tracks.some((t) => t.id === selectedTrackId)) {
+      selectedTrackId = project.tracks[0]?.id || null;
+    }
+    syncTopControls();
+    renderTracks();
+    renderPianoRoll();
+    renderMixer();
+  }
+  if (Array.isArray(data.fx_updates) && data.fx_updates.length) {
+    await audio.ensureContext().catch(() => {});
+    for (const fx of data.fx_updates) {
+      if (!fx.plugin || !fxUiState[fx.plugin]) continue;
+      if (fx.enabled !== undefined) fxUiState[fx.plugin].enabled = Boolean(fx.enabled);
+      if (fx.params) Object.assign(fxUiState[fx.plugin], fx.params);
+      audio.updateFx(fx.plugin, fxUiState[fx.plugin]);
+    }
+    renderFxRack();
+  }
+  if (data.theory) {
+    applyTheoryBadge(data.theory);
+  } else {
+    renderGlobalLanes();
+  }
+  if (data.explanation) {
+    setStatus(`🎼 [${data.engine || "AI"}] ${data.explanation}`, "#34d399");
+  }
+}
+
 async function executeNaturalCommand(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  if (!s) return;
-
-  // Add instrument track
-  const addMap = [
-    [/大提琴|cello/, "独奏大提琴", "cello", "cello_counterpoint"],
-    [/小提琴|violin/, "独奏小提琴", "violin", "strings_sustained"],
-    [/弦乐|string/, "交响弦乐合奏", "string_ensemble_1", "strings_sustained"],
-    [/古筝|koto/, "东方古筝", "koto", "pentatonic_flow"],
-    [/竖琴|harp/, "交响竖琴", "orchestral_harp", "classical_arpeggio"],
-    [/吉他|guitar/, "古典尼龙吉他", "acoustic_guitar_nylon", "guitar_fingerstyle"],
-    [/长笛|flute/, "银笛", "flute", "free"],
-    [/钢片琴|celesta/, "钢片琴", "celesta", "classical_arpeggio"],
-    [/圆号|horn/, "交响圆号", "french_horn", "strings_sustained"],
-    [/钢琴|piano/, "三角钢琴", "acoustic_grand_piano", "chopin_nocturne"],
-  ];
-
-  if (/加|添加|新增|来一把|来一架/.test(s)) {
-    for (const [re, name, inst, tex] of addMap) {
-      if (re.test(s)) {
-        await addNewTrack(name, inst, tex, tex !== "free");
-        setStatus(`已为你添加真实采样轨道「${name}」并自动跟随和弦轨！`, "#38bdf8");
-        return;
-      }
-    }
-  }
-
-  // Texture switch on selected or first follow track
-  const texMap = [
-    [/肖邦|夜曲/, "chopin_nocturne", "肖邦式夜曲伴奏"],
-    [/阿尔贝蒂|莫扎特/, "alberti_bass", "莫扎特阿尔贝蒂低音"],
-    [/琶音|流动/, "classical_arpeggio", "古典流动琶音"],
-    [/指弹|吉他/, "guitar_fingerstyle", "原声吉他分解指弹"],
-    [/爵士/, "jazz_voicing", "原声爵士切分和声"],
-    [/五声|古风/, "pentatonic_flow", "东方五声散板拨弦"],
-    [/柱式|温暖/, "block_warm", "温暖踏板柱式和弦"],
-  ];
-  for (const [re, tex, label] of texMap) {
-    if (re.test(s)) {
-      const tr = project.tracks.find((t) => t.id === selectedTrackId && t.followChords) || project.tracks.find((t) => t.followChords);
-      if (tr) {
-        tr.texture = tex;
-        await refreshFollowTrack(tr);
-        renderTracks();
-        renderPianoRoll();
-        setStatus(`已将「${tr.name}」织体改为「${label}」`, "#38bdf8");
-        return;
-      }
-    }
-  }
-
-  // Time signature
-  if (/3\/4|三拍|华尔兹/.test(s)) {
-    project.beatsPerBar = 3;
-    syncTopControls();
-    renderGlobalLanes();
-    await refreshAllFollowingTracks();
-    setStatus("已切换为 3/4 华尔兹拍号，所有声部已重新编排！", "#38bdf8");
-    return;
-  }
-  if (/6\/8|六八/.test(s)) {
-    project.beatsPerBar = 6;
-    syncTopControls();
-    renderGlobalLanes();
-    await refreshAllFollowingTracks();
-    setStatus("已切换为 6/8 抒情拍号！", "#38bdf8");
-    return;
-  }
-  if (/4\/4|四拍/.test(s)) {
-    project.beatsPerBar = 4;
-    syncTopControls();
-    renderGlobalLanes();
-    await refreshAllFollowingTracks();
-    setStatus("已切换为 4/4 常规拍号！", "#38bdf8");
-    return;
-  }
-
-  // Classic progression switch
-  for (const prog of CLASSIC_PROGRESSIONS) {
-    if (s.includes(prog.name.slice(0, 2).toLowerCase()) || (prog.id === "hisaishi" && /久石让|清新|动漫/.test(s)) || (prog.id === "canon" && /卡农/.test(s)) || (prog.id === "cinematic_epic" && /史诗|电影/.test(s))) {
-      project.chordTrack = prog.chords.map((sym, i) => ({ bar: i, lengthBars: 1, symbol: sym }));
-      project.totalBars = prog.chords.length;
-      project.keyLabel = prog.key;
-      syncTopControls();
-      renderGlobalLanes();
-      await refreshAllFollowingTracks();
-      setStatus(`已将全局和弦轨换成「${prog.name}」，所有乐器已跟随重配！`, "#38bdf8");
+  const prompt = String(raw || "").trim();
+  if (!prompt) return;
+  setStatus(`⏳ AI 编曲师正在按乐理推演：「${prompt}」...`, "#f59e0b");
+  els.btnRunCmd.disabled = true;
+  try {
+    const res = await fetch("/api/ai/compose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, project }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "AI 编曲接口错误");
+    if (data.needs_ai_brain) {
+      setStatus(data.explanation, "#f59e0b");
+      els.aiModal.classList.remove("hidden");
       return;
     }
+    await applyConductorPayload(data);
+  } catch (err) {
+    setStatus(`AI 编曲失败：${err.message}`, "#f43f5e");
+  } finally {
+    els.btnRunCmd.disabled = false;
   }
+}
 
-  if (/慢|温柔|舒缓/.test(s)) {
-    project.bpm = Math.max(52, project.bpm - 10);
-    syncTopControls();
-    setStatus(`速度放慢至 ${project.bpm} BPM，更有呼吸感`, "#34d399");
-    return;
-  }
-  if (/快|激动|提速/.test(s)) {
-    project.bpm = Math.min(160, project.bpm + 12);
-    syncTopControls();
-    setStatus(`速度提升至 ${project.bpm} BPM`, "#34d399");
-    return;
-  }
+// ---- AI Brain Settings Modal & Live SSE Bridge ----
+async function refreshAiStatus() {
+  try {
+    const res = await fetch("/api/ai/status");
+    const st = await res.json();
+    els.btnAiBrain.textContent =
+      st.active_mode === "antigravity-bridge"
+        ? "🔑 AI 大脑: Live Bridge"
+        : `🔑 AI 大脑: ${st.active_mode}`;
+    els.aiStatusNote.textContent =
+      st.active_mode === "antigravity-bridge"
+        ? "当前为 Live Bridge 模式：你可以填入 Gemini / DeepSeek / Qwen / OpenAI Key，或启动本地 Ollama；也可以直接把自然语言音乐需求发给 Antigravity，实时推入本页面！"
+        : `已连接：${st.active_mode} (${st.active_model})${st.ollama_models?.length ? ` · 检测到本地 Ollama: ${st.ollama_models.join(", ")}` : ""}`;
+  } catch {}
+}
 
-  setStatus(`提示：可尝试「加一把大提琴」「改成3/4华尔兹」「左手换成阿尔贝蒂低音」「换成久石让和弦」「加一把古筝」`, "#f59e0b");
+els.btnAiBrain.addEventListener("click", () => {
+  refreshAiStatus();
+  els.aiModal.classList.remove("hidden");
+});
+els.aiClose.addEventListener("click", () => els.aiModal.classList.add("hidden"));
+els.aiSave.addEventListener("click", async () => {
+  const res = await fetch("/api/ai/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      provider: els.aiProvider.value,
+      api_key: els.aiApiKey.value,
+      base_url: els.aiBaseUrl.value,
+      model: els.aiModel.value,
+    }),
+  });
+  if (res.ok) {
+    els.aiModal.classList.add("hidden");
+    await refreshAiStatus();
+    setStatus("✓ AI 编曲大脑配置已更新，现在可以自由用自然语言指挥整个工作站！", "#34d399");
+  }
+});
+
+function connectLiveSseBridge() {
+  try {
+    const es = new EventSource("/api/live/events");
+    es.addEventListener("daw_update", (ev) => {
+      try {
+        const payload = JSON.parse(ev.data);
+        applyConductorPayload(payload);
+      } catch {}
+    });
+  } catch {}
 }
 
 els.btnRunCmd.addEventListener("click", () => { executeNaturalCommand(els.cmdInput.value); els.cmdInput.value = ""; });
@@ -1696,4 +1754,6 @@ renderInstrumentBrowser();
 renderHarmonyAssistant();
 renderMpcPads();
 drawSamplerWaveform();
+refreshAiStatus();
+connectLiveSseBridge();
 loadTemplate("chopin_nocturne");

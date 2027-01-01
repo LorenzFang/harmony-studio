@@ -9,8 +9,10 @@ Powered by:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import json
 import math
 import os
 import random
@@ -24,9 +26,12 @@ import music21
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from ai_conductor import AI_CONFIG, call_llm_conductor, execute_daw_ops, get_ai_status
+from theory_engine import analyze_project_theory
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
@@ -954,6 +959,156 @@ async def sample_process(
         "peaks": _compute_peaks(seg, bins=160),
         "audio_base64_wav": _encode_wav_b64(seg, sr),
     }
+
+
+# ---- Universal AI Conductor, Music Theory Audit & Live SSE Bridge ----
+
+_LIVE_STATE: dict[str, Any] = {}
+_SSE_QUEUES: list[asyncio.Queue] = []
+
+
+async def _broadcast_sse(event_name: str, payload: dict[str, Any]) -> None:
+    msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    dead = []
+    for q in _SSE_QUEUES:
+        try:
+            q.put_nowait(msg)
+        except Exception:
+            dead.append(q)
+    for q in dead:
+        if q in _SSE_QUEUES:
+            _SSE_QUEUES.remove(q)
+
+
+class TheoryAuditRequest(BaseModel):
+    chordTrack: list[dict[str, Any]]
+    tracks: list[dict[str, Any]]
+    keyLabel: str = "A minor"
+
+
+@app.post("/api/theory/audit")
+def theory_audit(req: TheoryAuditRequest) -> dict[str, Any]:
+    return {"ok": True, "theory": analyze_project_theory(req.chordTrack, req.tracks, req.keyLabel)}
+
+
+@app.get("/api/ai/status")
+def ai_status() -> dict[str, Any]:
+    return {"ok": True, **get_ai_status()}
+
+
+class AiConfigRequest(BaseModel):
+    provider: str = "auto"
+    api_key: str = ""
+    base_url: str = ""
+    model: str = ""
+
+
+@app.post("/api/ai/config")
+def ai_config(req: AiConfigRequest) -> dict[str, Any]:
+    AI_CONFIG["provider"] = req.provider
+    if req.api_key:
+        AI_CONFIG["api_key"] = req.api_key.strip()
+    AI_CONFIG["base_url"] = req.base_url.strip()
+    AI_CONFIG["model"] = req.model.strip()
+    return {"ok": True, **get_ai_status()}
+
+
+class AiComposeRequest(BaseModel):
+    prompt: str
+    project: dict[str, Any]
+
+
+@app.post("/api/ai/compose")
+async def ai_compose(req: AiComposeRequest) -> dict[str, Any]:
+    global _LIVE_STATE
+    _LIVE_STATE = req.project
+    try:
+        llm_res = call_llm_conductor(req.prompt, req.project)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM 调用失败: {exc}") from exc
+
+    if not llm_res.get("ok"):
+        return llm_res
+
+    ops = llm_res.get("ops") or []
+    updated_proj, fx_updates, theory = execute_daw_ops(req.project, ops)
+    _LIVE_STATE = updated_proj
+
+    payload = {
+        "ok": True,
+        "engine": llm_res.get("engine"),
+        "explanation": llm_res.get("explanation", "已完成编曲更新"),
+        "ops": ops,
+        "project": updated_proj,
+        "fx_updates": fx_updates,
+        "theory": theory,
+    }
+    await _broadcast_sse("daw_update", payload)
+    return payload
+
+
+class LiveOpsRequest(BaseModel):
+    explanation: str = "实时推送编曲指令"
+    ops: list[dict[str, Any]]
+    project: dict[str, Any] | None = None
+
+
+@app.post("/api/live/state")
+def sync_live_state(state: dict[str, Any]) -> dict[str, Any]:
+    global _LIVE_STATE
+    _LIVE_STATE = state
+    return {"ok": True}
+
+
+@app.get("/api/live/state")
+def get_live_state() -> dict[str, Any]:
+    return {"ok": True, "project": _LIVE_STATE}
+
+
+@app.post("/api/live/push-ops")
+async def push_live_ops(req: LiveOpsRequest) -> dict[str, Any]:
+    """
+    Allows an external AI Conductor (such as Antigravity directly in chat!) to execute
+    rigorous atomic DAW ops and push them live to the open browser tab via SSE!
+    """
+    global _LIVE_STATE
+    base_proj = req.project if req.project else _LIVE_STATE
+    if not base_proj:
+        raise HTTPException(status_code=400, detail="No active DAW project state loaded in browser yet.")
+    updated_proj, fx_updates, theory = execute_daw_ops(base_proj, req.ops)
+    _LIVE_STATE = updated_proj
+    payload = {
+        "ok": True,
+        "engine": "Antigravity Live Conductor",
+        "explanation": req.explanation,
+        "ops": req.ops,
+        "project": updated_proj,
+        "fx_updates": fx_updates,
+        "theory": theory,
+    }
+    await _broadcast_sse("daw_update", payload)
+    return payload
+
+
+@app.get("/api/live/events")
+async def live_events() -> StreamingResponse:
+    q: asyncio.Queue = asyncio.Queue()
+    _SSE_QUEUES.append(q)
+
+    async def gen():
+        try:
+            yield 'event: connected\ndata: {"ok":true}\n\n'
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            if q in _SSE_QUEUES:
+                _SSE_QUEUES.remove(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.get("/")

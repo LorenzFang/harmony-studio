@@ -59,6 +59,7 @@
       </div>
 
       <div class="top-right">
+        <button id="btnAiBrain" class="t-btn" title="配置 Gemini / DeepSeek / Qwen / Ollama 或使用 Antigravity 实时直控">🔑 AI 大脑: 检测中</button>
         <button id="btnHumRecord" class="hum-rec-btn">● 哼唱作曲</button>
         <label class="t-btn file-upload-btn" title="上传清唱/哼唱 WAV 或 MP3">
           ↑ 导入哼唱
@@ -68,17 +69,18 @@
       </div>
     </header>
 
-    <!-- Status / Natural Language Arranger Bar -->
+    <!-- Status, Live music21 Theory Audit & Universal AI Conductor Bar -->
     <div class="command-strip">
       <span class="status-dot" id="statusDot"></span>
-      <span class="status-text" id="statusText">就绪 · 使用真实音乐会采样乐器（无塑料电子音色）</span>
+      <span class="status-text" id="statusText">就绪 · 真实采样 + music21 乐理校验 + 通用 AI 编曲协议</span>
+      <span class="theory-badge" id="theoryBadge" title="music21 实时乐理严谨性校验">乐理校验: 计算中...</span>
       <div class="cmd-input-wrap">
         <input
           id="cmdInput"
           type="text"
-          placeholder="对编曲助手说：加一把大提琴 / 改成3/4华尔兹 / 左手换成阿尔贝蒂低音 / 换成久石让和弦 / 加上古筝..."
+          placeholder="自由描述任何音乐构想：第5-8小节渐强转大调，大提琴走下行低音线，钢琴换成跨八度分解，挂淡淡回声..."
         />
-        <button id="btnRunCmd" class="cmd-btn">执行</button>
+        <button id="btnRunCmd" class="cmd-btn">AI 自由编曲</button>
       </div>
     </div>
 
@@ -313,6 +315,37 @@
       <button id="cpApply" class="cmd-btn">确定</button>
     </div>
     <div class="cp-quick" id="cpQuick"></div>
+  </div>
+
+  <!-- AI Brain Configuration Modal (In-memory only, never saved to Git) -->
+  <div class="chord-popover hidden" id="aiModal" style="width:420px;top:110px;">
+    <div class="cp-head">
+      <span>🔑 AI 编曲大脑配置（摆脱穷举，自由自然语言直控）</span>
+      <button id="aiClose" class="cp-close">✕</button>
+    </div>
+    <div class="ai-modal-body">
+      <p class="muted-note" id="aiStatusNote">检测中...</p>
+      <label class="ai-field">提供方 Provider
+        <select id="aiProvider" class="s1-select">
+          <option value="auto">自动检测 (Gemini / OpenAI / 本地 Ollama)</option>
+          <option value="gemini">Google Gemini (gemini-2.5-flash / gemini-helium)</option>
+          <option value="openai">OpenAI 兼容 (DeepSeek / Qwen / Moonshot / OpenAI)</option>
+          <option value="ollama">本地免费 Ollama (127.0.0.1:11434)</option>
+        </select>
+      </label>
+      <label class="ai-field">API Key（仅存内存，重启清空，绝不写入 Git）
+        <input id="aiApiKey" type="password" placeholder="留空则使用本地 Ollama 或 Antigravity Live Bridge" />
+      </label>
+      <label class="ai-field">Base URL（OpenAI 兼容接口选填，如 DeepSeek / Qwen）
+        <input id="aiBaseUrl" type="text" placeholder="如 https://api.deepseek.com/v1" />
+      </label>
+      <label class="ai-field">模型名称 Model（选填）
+        <input id="aiModel" type="text" placeholder="如 gemini-2.5-flash / deepseek-chat / qwen2.5" />
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button id="aiSave" class="cmd-btn">保存并启用</button>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/static/app.js"></script>

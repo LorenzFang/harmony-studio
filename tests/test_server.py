@@ -132,6 +132,76 @@ class TestHarmonyStudioBackend(unittest.TestCase):
         self.assertEqual(proc["pitch_semitones"], 5.0)
         self.assertTrue(len(proc["audio_base64_wav"]) > 100)
 
+    def test_music21_theory_audit_and_atomic_conductor_ops(self) -> None:
+        base_project = {
+            "title": "Theory Test",
+            "bpm": 78,
+            "beatsPerBar": 3,
+            "totalBars": 4,
+            "humanize": 0.3,
+            "keyLabel": "A minor",
+            "chordTrack": [
+                {"bar": 0, "lengthBars": 1, "symbol": "Am"},
+                {"bar": 1, "lengthBars": 1, "symbol": "Dm7"},
+                {"bar": 2, "lengthBars": 1, "symbol": "E7"},
+                {"bar": 3, "lengthBars": 1, "symbol": "Am"},
+            ],
+            "tracks": [
+                {
+                    "id": "t_piano",
+                    "name": "Grand Piano",
+                    "instrument": "acoustic_grand_piano",
+                    "texture": "chopin_nocturne",
+                    "followChords": True,
+                    "volume": 0.8,
+                    "pan": 0.0,
+                    "muted": False,
+                    "solo": False,
+                    "notes": [],
+                }
+            ],
+        }
+
+        ops = [
+            {"op": "add_track", "id": "t_cello", "name": "Cello Counterpoint", "instrument": "cello", "followChords": True},
+            {
+                "op": "compose_track",
+                "trackId": "t_piano",
+                "pattern": "arpeggio_wave",
+                "voicing_style": "open",
+                "register_octave": 4,
+                "dynamics": "mp",
+                "dynamics_arc": "crescendo",
+                "articulation": "legato",
+            },
+            {
+                "op": "compose_track",
+                "trackId": "t_cello",
+                "pattern": "walking_bass",
+                "register_octave": 2,
+                "dynamics": "mf",
+            },
+            {"op": "set_fx", "plugin": "open_air", "enabled": True, "params": {"space": "cathedral", "mix": 0.45}},
+        ]
+
+        resp = self.client.post(
+            "/api/live/push-ops",
+            json={"explanation": "Add cello walking bass + open-voicing crescendo piano", "ops": ops, "project": base_project},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["project"]["tracks"]), 2)
+        self.assertGreater(len(data["project"]["tracks"][0]["notes"]), 10)
+        self.assertGreater(len(data["project"]["tracks"][1]["notes"]), 6)
+
+        # Verify music21 Roman numeral analysis & authentic cadence (E7 -> Am in A minor)
+        theory = data["theory"]
+        self.assertEqual(len(theory["roman_analysis"]), 4)
+        self.assertIn("正格终止", theory["cadence"])
+        self.assertEqual(len(theory["range_issues"]), 0)
+        self.assertEqual(len(data["fx_updates"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

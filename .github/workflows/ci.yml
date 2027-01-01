@@ -41,6 +41,8 @@ jobs:
           name: harmony-studio-backup-${{ github.sha }}
           path: |
             server.py
+            theory_engine.py
+            ai_conductor.py
             requirements.txt
             README.md
             static/
